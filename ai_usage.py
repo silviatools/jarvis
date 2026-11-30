@@ -78,6 +78,13 @@ TASK_ROLES = ["studyBrief", "triage", "title", "notesTargets", "healthExtract"]
 
 # prompt_cache_retention OpenAI: "" — не передавать (по умолчанию API), in_memory — 5–10 минут, 24h — расширенный кэш (поддерживают не все модели)
 CACHE_RETENTIONS = ("", "in_memory", "24h")
+CACHE_RETENTION_DEFAULT = "24h"
+
+# Набор групп инструментов между ходами. stickyMinutes — сколько минут набор диалога «липкий» (только растёт, не пересобирается каждый ход;
+# 0 — не помнить, каждый ход подбирается заново); baseGroups — группы, которые подключены всегда (дороже холодный запрос, но префикс
+# совпадает между ходами); keepAcrossDialogs — не сбрасывать набор при новом диалоге (после паузы), пока не прошло stickyMinutes.
+GROUPS_DEFAULTS = {"stickyMinutes": 10, "baseGroups": [], "keepAcrossDialogs": False}
+GROUPS_STICKY_MAX = 1440
 
 # Защита цикла ассистента от пустых шагов (jarvis._TurnState). Границы — (мин, макс).
 LOOP_DEFAULTS = {"maxSteps": 8, "sameCallRetries": 0, "errorStop": 4, "resultMaxChars": 30000,
@@ -104,6 +111,25 @@ def loop_cfg(raw) -> dict:
     return out
 
 
+def groups_cfg(raw) -> dict:
+    out = {"stickyMinutes": GROUPS_DEFAULTS["stickyMinutes"], "baseGroups": [], "keepAcrossDialogs": GROUPS_DEFAULTS["keepAcrossDialogs"]}
+    raw = raw if isinstance(raw, dict) else {}
+    try:
+        out["stickyMinutes"] = max(0, min(GROUPS_STICKY_MAX, int(float(raw.get("stickyMinutes", out["stickyMinutes"])))))
+    except (TypeError, ValueError):
+        pass
+    base = raw.get("baseGroups")
+    if isinstance(base, list):
+        seen = []
+        for g in base:
+            if isinstance(g, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,29}", g) and g not in seen:
+                seen.append(g)
+        out["baseGroups"] = seen[:30]
+    if isinstance(raw.get("keepAcrossDialogs"), bool):
+        out["keepAcrossDialogs"] = raw["keepAcrossDialogs"]
+    return out
+
+
 def default_ai_models() -> dict:
     return {
         "enabled": True,
@@ -120,7 +146,8 @@ def default_ai_models() -> dict:
         "escalationDailyLimit": 40,
         "toolGroups": False,
         "promptCache": True,
-        "cacheRetention": "",
+        "cacheRetention": CACHE_RETENTION_DEFAULT,
+        "groupsSticky": dict(GROUPS_DEFAULTS),
         "compactPrompt": True,
         "turnLog": True,
         "loop": dict(LOOP_DEFAULTS),
@@ -143,7 +170,8 @@ def normalize(settings) -> dict:
             out[k] = v
     out["loop"] = loop_cfg(cur.get("loop"))
     if out.get("cacheRetention") not in CACHE_RETENTIONS:
-        out["cacheRetention"] = ""
+        out["cacheRetention"] = CACHE_RETENTION_DEFAULT
+    out["groupsSticky"] = groups_cfg(cur.get("groupsSticky"))
     try:
         out["escalationDailyLimit"] = max(0, int(out.get("escalationDailyLimit") or 0))
     except (TypeError, ValueError):
@@ -222,7 +250,16 @@ def catalog() -> dict:
         "defaultModels": DEFAULT_MODELS,
         "roles": [{"key": k, "label": v["label"], "hint": v["hint"], "fallback": v["fallback"]} for k, v in ROLES.items()],
         "defaults": default_ai_models(),
+        "toolGroups": _tool_group_list(),
     }
+
+
+def _tool_group_list() -> list:
+    try:
+        import tool_groups
+    except Exception:
+        return []
+    return [{"id": g, "title": d["title"], "always": g in tool_groups.ALWAYS} for g, d in tool_groups.GROUPS.items()]
 
 
 def resolve_role(settings, role: str, preset_model: str = "") -> dict:

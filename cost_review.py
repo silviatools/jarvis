@@ -12,6 +12,7 @@ cost_review.py — навык «Анализ расходов ИИ» (`ai_cost_r
 Качество ответов не измеряется: ошибки, эскалации и повторы — признаки проблемы, а не оценка.
 """
 
+import bisect
 import hashlib
 import html
 import json
@@ -60,7 +61,7 @@ DEFAULTS = {
                "mode": "template"},
     "thresholds": {"expensiveTurnUsd": 0.03, "manySteps": 6, "bigInputTokens": 20000, "lowCachePct": 40, "escalationPct": 15,
                    "backgroundPct": 40, "reasoningPct": 40, "fullSetPct": 30, "expensiveModelIn": 2.0, "toolsMorePerTurn": 0.3,
-                   "toolFailPct": 15, "stopPct": 5, "prefixChangePct": 20},
+                   "toolFailPct": 15, "stopPct": 5, "prefixChangePct": 20, "firstStepPct": 30},
     "view": {"days": 7, "top": 10, "sections": {"daily": True, "roles": True, "models": True, "funcs": True, "top": True, "findings": True}},
     "repeatFlag": False,
     "sendText": False,
@@ -78,6 +79,7 @@ _LIMITS = {
     ("thresholds", "expensiveModelIn"): (0.01, 1000, False), ("thresholds", "toolsMorePerTurn"): (0, 20, False),
     ("view", "days"): (1, MAX_PERIOD_DAYS, True), ("view", "top"): (1, 50, True),
     ("thresholds", "toolFailPct"): (1, 100, False), ("thresholds", "stopPct"): (1, 100, False), ("thresholds", "prefixChangePct"): (1, 100, False),
+    ("thresholds", "firstStepPct"): (1, 100, False),
     ("diag", "retentionDays"): (1, 120, True), ("diag", "maxMb"): (1, 200, True),
     ("comment", "dailyLimit"): (0, 200, True), ("comment", "maxChars"): (300, 4000, True),
 }
@@ -610,6 +612,133 @@ _FAIL_FIX = {
 }
 
 
+FIRST_STEP_GAP_MIN = 5      # кэш OpenAI без расширенного срока живёт 5–10 минут без обращений
+_FIRST_STEP_OVERHEAD = 150  # токенов нового сообщения пользователя: их кэшировать нельзя
+FIRST_STEP_CAUSES = {
+    "warm": "кэш сработал",
+    "first": "первый ход периода",
+    "pause": "пауза между ходами дольше 5 минут",
+    "groups": "набор инструментов отличался от прошлого хода",
+    "same": "набор тот же, пауза короткая, а кэша нет",
+}
+
+
+def _chat_turns_from_calls(calls: list, turn_rows: list) -> list:
+    """Ходы чата из журнала: вызовы по turn_id, у старых записей (без id) — по порядку шагов; итог хода — по id или по времени."""
+    cs = sorted([c for c in calls if c.get("func") == "chat"], key=lambda c: (c.get("ts", 0), c.get("step", 0)))
+    groups, cur = [], None
+    for c in cs:
+        tid = c.get("turn")
+        new = (cur is None or c.get("step", 1) == 1 or (tid and tid != cur["tid"]) or (not tid and cur["tid"])
+               or c.get("ts", 0) - cur["calls"][-1].get("ts", 0) > 600)
+        if new:
+            cur = {"tid": tid, "calls": [c]}
+            groups.append(cur)
+        else:
+            cur["calls"].append(c)
+    rows = sorted([t for t in turn_rows if t.get("func") == "chat"], key=lambda t: t.get("ts", 0))
+    by_id = {t["turn"]: t for t in rows if t.get("turn")}
+    legacy = [t for t in rows if not t.get("turn")]
+    lts = [t.get("ts", 0) for t in legacy]
+    used = set()
+    out = []
+    for g in groups:
+        calls_g = g["calls"]
+        first = calls_g[0]
+        if first.get("step", 1) != 1:
+            continue
+        t = by_id.get(g["tid"]) if g["tid"] else None
+        if t is None and not g["tid"]:
+            last = calls_g[-1].get("ts", 0)
+            i = bisect.bisect_left(lts, last - 1)
+            for q in range(i, min(i + 3, len(legacy))):
+                if q not in used and legacy[q].get("ts", 0) - last < 30:
+                    used.add(q)
+                    t = legacy[q]
+                    break
+        out.append({"calls": calls_g, "turn": t, "start": first.get("ts", 0), "end": calls_g[-1].get("ts", 0)})
+    out.sort(key=lambda x: x["start"])
+    return out
+
+
+def first_step_stats(calls: list, turn_rows: list, cfg: dict = None) -> dict:
+    """Первый шаг хода чата отдельно от остальных: доля кэша, цена «холодных» первых шагов и причина, почему кэша нет.
+    Причины определяются по паузе до прошлого хода и по набору групп инструментов (из итога хода). «ceiling» — верхняя граница
+    экономии, если бы кэшировалась вся повторяющаяся часть входа, а не прогноз."""
+    ts = _chat_turns_from_calls(calls, turn_rows)
+    chat_usd = sum(c.get("usd", 0.0) for t in ts for c in t["calls"])
+    buckets = {k: {"turns": 0, "usd": 0.0, "ceilingUsd": 0.0, "in": 0} for k in FIRST_STEP_CAUSES}
+    f_in = f_cached = f_usd = l_in = l_cached = 0
+    prev = None
+    for t in ts:
+        c = t["calls"][0]
+        inp, cached = c.get("in", 0), c.get("cached", 0)
+        f_in += inp
+        f_cached += cached
+        f_usd += c.get("usd", 0.0)
+        for x in t["calls"][1:]:
+            l_in += x.get("in", 0)
+            l_cached += x.get("cached", 0)
+        groups = tuple(sorted((t["turn"] or {}).get("groups") or [])) if t["turn"] else None
+        if inp and cached >= 0.5 * inp:
+            cause = "warm"
+        elif prev is None:
+            cause = "first"
+        elif (t["start"] - prev["end"]) / 60 >= FIRST_STEP_GAP_MIN:
+            cause = "pause"
+        elif groups and prev["groups"] and groups != prev["groups"]:
+            cause = "groups"
+        else:
+            cause = "same"
+        b = buckets[cause]
+        b["turns"] += 1
+        b["usd"] += c.get("usd", 0.0)
+        b["in"] += inp
+        if cause != "warm" and not ai_usage.is_unpriced(c) and inp > cached:
+            full = max(cached, inp - _FIRST_STEP_OVERHEAD)
+            b["ceilingUsd"] += max(0.0, ai_usage.cost(c.get("model"), inp, cached) - ai_usage.cost(c.get("model"), inp, full))
+        prev = {"end": t["end"], "groups": groups}
+    n = len(ts)
+    cold = sum(b["usd"] for k, b in buckets.items() if k != "warm")
+    ceiling = sum(b["ceilingUsd"] for k, b in buckets.items() if k != "warm")
+    for b in buckets.values():
+        b["usd"] = round(b["usd"], 4)
+        b["ceilingUsd"] = round(b["ceilingUsd"], 4)
+    return {
+        "turns": n, "in": f_in, "cached": f_cached, "cachePct": round(100 * f_cached / f_in) if f_in else 0,
+        "laterCachePct": round(100 * l_cached / l_in) if l_in else None,
+        "usd": round(f_usd, 4), "chatUsd": round(chat_usd, 4), "sharePct": _share(f_usd, chat_usd),
+        "coldUsd": round(cold, 4), "ceilingUsd": round(ceiling, 4), "ceilingPct": _share(ceiling, chat_usd),
+        "buckets": buckets, "causes": FIRST_STEP_CAUSES, "gapMin": FIRST_STEP_GAP_MIN,
+        "note": "ceiling — верхняя граница, а не прогноз: она предполагает, что при том же начале запроса кэшируется весь вход, кроме нового сообщения.",
+    }
+
+
+def first_step_findings(fs: dict, cfg: dict) -> list:
+    th = cfg["thresholds"]
+    if not fs or fs["turns"] < 10:
+        return []
+    low = fs["cachePct"] < th["lowCachePct"]
+    if not (low and fs["sharePct"] >= th["firstStepPct"]):
+        return []
+    b = fs["buckets"]
+    cold = [(k, v) for k, v in b.items() if k not in ("warm", "first")]
+    key, _ = max(cold, key=lambda kv: kv[1]["ceilingUsd"]) if cold else ("same", None)
+    fixes = {
+        "pause": "Паузы между ходами дольше 5 минут остужают кэш: включите «Срок жизни кэша» 24 часа (Настройки → Ассистент → «Кэш и промпт»).",
+        "groups": "Набор групп инструментов меняется между ходами и ломает начало запроса: увеличьте «липкость» набора и/или задайте постоянные группы "
+                  "(«Группы инструментов»), либо выключите подбор групп. Сравните цену: больший набор дороже на холодном ходе.",
+        "same": "Набор и пауза те же, а кэша нет: причина не в наборе групп. Скачайте выгрузку для разбора и посмотрите sameShortGapMissed — "
+                "если префикс совпадал, а кэша нет, дело в кэше на стороне API (маршрутизация, вытеснение), а не в промпте.",
+    }
+    cause = FIRST_STEP_CAUSES[key]
+    return [_f("first_step_cold", "warn", "Первый шаг хода почти не использует кэш",
+               f"Первые шаги — {fs['sharePct']}% расхода чата ({usd_str(fs['usd'])}), кэша в них {fs['cachePct']}% против "
+               f"{fs['laterCachePct'] if fs['laterCachePct'] is not None else '—'}% на следующих шагах. Самая крупная причина — «{cause}» "
+               f"(до {usd_str(b[key]['ceilingUsd'])} верхней границы экономии; всего по всем причинам до {usd_str(fs['ceilingUsd'])}, {fs['ceilingPct']}% расхода чата — это потолок, не прогноз).",
+               fixes.get(key, ""))]
+
+
 def diag_findings(failures: list, stops: dict, prefix: dict, cfg: dict) -> list:
     """Выводы по журналу диагностики (ai_diag): какие инструменты падают, как часто срабатывает защита, стабилен ли префикс."""
     th = cfg["thresholds"]
@@ -670,6 +799,8 @@ def analyze(days: int, cfg: dict, now: float = None, top: int = None) -> dict:
         x["usd"] = round(x["usd"], 4)
         x["avg"] = round(x["usd"] / x["turns"], 4) if x["turns"] else 0
     findings = period_findings(calls, turns, cards, cfg) if calls else []
+    first_step = first_step_stats(calls, turns, cfg)
+    findings += first_step_findings(first_step, cfg)
     diag = {"toolFailures": [], "stops": {}, "prefix": {"byFunc": []}, "file": {}}
     if ai_diag:
         try:
@@ -701,7 +832,7 @@ def analyze(days: int, cfg: dict, now: float = None, top: int = None) -> dict:
                     "avgSteps": round(sum(t.get("steps", 0) for t in chat_turns) / len(chat_turns), 1) if chat_turns else 0},
         "top": [public_card(c, cfg, steps=False) for c in ranked],
         "expensive": {"count": len(exp), "usd": round(sum(c["usd"] for c in exp), 4)},
-        "findings": findings, "notMeasured": not_measured, "diag": diag,
+        "findings": findings, "notMeasured": not_measured, "diag": diag, "firstStep": first_step,
         "digest": {"usd": total["usd"], "codes": sorted({f["code"] for f in findings if f["level"] == "warn"})},
     }
 
@@ -720,7 +851,8 @@ def compact_analysis(a: dict, focus: str = "all", limit_lines: int = 5) -> dict:
            "expensive": a["expensive"], "findings": [{k: f[k] for k in ("code", "level", "title", "text", "fix")} for f in fs],
            "byFunc": a["byFunc"][:limit_lines], "byRole": a["byRole"][:limit_lines], "byModel": a["byModel"][:limit_lines],
            "byType": a["byType"][:limit_lines], "quality": a["quality"], "notMeasured": a["notMeasured"],
-           "toolFailures": [x for x in a["diag"]["toolFailures"] if x["fails"]][:limit_lines], "stops": a["diag"]["stops"]}
+           "toolFailures": [x for x in a["diag"]["toolFailures"] if x["fails"]][:limit_lines], "stops": a["diag"]["stops"],
+           "firstStep": {k: a["firstStep"][k] for k in ("turns", "cachePct", "laterCachePct", "usd", "sharePct", "coldUsd", "ceilingUsd", "ceilingPct", "buckets")}}
     if a["total"]["unpricedCalls"]:
         out["warning"] = "У части запросов цена не определена — итог занижен."
     return out
@@ -1178,7 +1310,7 @@ def build_export(app: dict, days: int, current: dict = None) -> dict:
     cfg = config(app)
     days = max(1, min(int(days or cfg["view"]["days"]), MAX_PERIOD_DAYS))
     a = analyze(days, cfg, top=10)
-    keep = ("days", "total", "prev", "byDay", "byRole", "byModel", "byFunc", "byType", "quality", "expensive", "notMeasured")
+    keep = ("days", "total", "prev", "byDay", "byRole", "byModel", "byFunc", "byType", "quality", "expensive", "notMeasured", "firstStep")
     analysis = {k: a[k] for k in keep}
     analysis["findings"] = [{k: f[k] for k in ("code", "level", "title", "text", "fix")} for f in a["findings"]]
     return ai_diag.build_export(days, skill_config=cfg, ai_models=ai_usage.normalize((app or {}).get("settings") or {}),

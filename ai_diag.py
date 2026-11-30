@@ -269,6 +269,9 @@ def stop_reasons(days: int, now: float = None, rows: list = None) -> dict:
     return out
 
 
+SHORT_GAP_S = 300   # пауза, в пределах которой кэш OpenAI обычно ещё жив (5–10 минут)
+
+
 def prefix_stats(days: int, now: float = None, rows: list = None) -> dict:
     """Стабилен ли префикс (системный промпт + инструменты) между ходами. Для первых шагов ходов одной функции считаем, сколько раз
     он менялся и какая часть (промпт / инструменты), и долю кэша на шагах со сменой и без смены."""
@@ -281,7 +284,21 @@ def prefix_stats(days: int, now: float = None, rows: list = None) -> dict:
     for (func, model), lst in by.items():
         changes = sys_ch = tools_ch = 0
         same_in = same_cached = chg_in = chg_cached = 0
+        same_short = same_short_miss = same_long = dyn_ch = hist_sh = 0
         for prev, cur in zip(lst, lst[1:]):
+            if cur.get("dyn_hash") and prev.get("dyn_hash") and cur["dyn_hash"] != prev["dyn_hash"]:
+                dyn_ch += 1
+            if (cur.get("hist_first") and prev.get("hist_first") and cur["hist_first"] != prev["hist_first"]
+                    and cur.get("hist_msgs", 0) > 1 and (cur.get("gap_s") or 0) <= SHORT_GAP_S):
+                hist_sh += 1
+            if cur.get("prefix") == prev.get("prefix"):
+                gap = cur.get("gap_s")
+                if gap is not None and gap <= SHORT_GAP_S:
+                    same_short += 1
+                    if cur.get("in", 0) and cur.get("cached", 0) < 0.5 * cur["in"]:
+                        same_short_miss += 1
+                elif gap is not None:
+                    same_long += 1
             if cur.get("prefix") != prev.get("prefix"):
                 changes += 1
                 sys_ch += 1 if cur.get("sys_hash") != prev.get("sys_hash") else 0
@@ -292,7 +309,8 @@ def prefix_stats(days: int, now: float = None, rows: list = None) -> dict:
                 same_in += cur.get("in", 0)
                 same_cached += cur.get("cached", 0)
         out.append({"func": func, "model": model, "turns": len(lst), "distinct": len({r.get("prefix") for r in lst}), "changes": changes,
-                    "sysChanges": sys_ch, "toolsChanges": tools_ch,
+                    "sysChanges": sys_ch, "toolsChanges": tools_ch, "dynChanges": dyn_ch, "histShifts": hist_sh,
+                    "sameShortGap": same_short, "sameShortGapMissed": same_short_miss, "sameLongGap": same_long,
                     "cachePctSame": round(100 * same_cached / same_in) if same_in else None,
                     "cachePctChanged": round(100 * chg_cached / chg_in) if chg_in else None})
     out.sort(key=lambda x: (-x["changes"], -x["turns"]))
@@ -306,11 +324,11 @@ _SAFE_STR = re.compile(r"^[A-Za-z0-9_.:+/\- ]{0,48}$")
 _KEYS = {
     "step": ["kind", "ts", "turn", "func", "role", "model", "effort", "step", "in", "cached", "out", "reasoning", "sys_chars", "static_chars",
              "tools_n", "tools_chars", "prefix", "sys_hash", "tools_hash", "hist_msgs", "hist_chars", "res_chars", "cache", "compact", "grp",
-             "release"],
+             "release", "dyn_chars", "dyn_hash", "static_head", "tools_head", "gap_s", "ckey", "ret", "hist_first"],
     "tool": ["kind", "ts", "turn", "func", "step", "name", "ok", "err", "ms", "res", "trunc", "repeat", "repeat_err", "dup", "args", "blocked"],
     "turn": ["kind", "ts", "turn", "func", "role", "model", "steps", "ok", "stop", "tool_calls", "tool_errors", "blocked", "dups", "trunc",
              "esc", "groups", "tools_more", "cache", "hist_msgs"],
-    "call": ["kind", "ts", "turn", "model", "role", "func", "effort", "step", "in", "cached", "out", "reasoning", "usd", "priced", "src",
+    "call": ["kind", "ts", "turn", "provider", "model", "role", "func", "effort", "step", "in", "cached", "out", "reasoning", "usd", "priced", "src",
              "tools_n", "sys_n", "grp", "cache", "compact", "write"],
     "usage_turn": ["kind", "ts", "turn", "func", "role", "model", "steps", "ok", "tool_errors", "esc", "groups", "tools_more", "confirm",
                    "tool_calls", "grp", "repeat", "self", "usd"],
@@ -341,11 +359,11 @@ FIELDS_DOC = {
     "settings.aiModels": "Модели по ролям, рассуждения, эскалация, кэш и защита цикла (loop). Без ключей и токенов.",
     "settings.skills": "Переключатели навыков ассистента (id → включён).",
     "current": "Размеры префикса запроса при текущих настройках: static_chars — стабильная часть промпта, tools_chars/tools_n — блок инструментов, prefix/sys_hash/tools_hash — хэши.",
-    "analysis": "Сводка периода (расход по дням, ролям, моделям, функциям, выводы) — как в разделе «Анализ использования нейросетей».",
+    "analysis": "Сводка периода (расход по дням, ролям, моделям, функциям, выводы) — как в разделе «Анализ использования нейросетей». analysis.firstStep — первые шаги ходов чата: доля кэша, цена «холодных» шагов и причина (warm — кэш сработал, first — первый ход периода, pause — пауза дольше 5 минут, groups — другой набор групп инструментов, same — набор и пауза те же, а кэша нет); ceilingUsd — верхняя граница экономии, не прогноз.",
     "toolFailures": "По инструментам: calls — вызовов, fails — сбоев, classes — классы ошибок, blocked — заблокированные повторы, dups — дубли, avgMs, maxChars — макс. размер результата, truncated — сколько раз обрезан.",
     "stopReasons": "Причины остановки ходов: done — нормальный конец, step_limit — лимит шагов, error_streak — подряд ошибки, failed — сбой/обрыв.",
-    "prefix": "Стабильность префикса: changes — сколько раз менялся между ходами, sysChanges/toolsChanges — что именно, cachePctSame/cachePctChanged — доля кэша без смены и со сменой.",
-    "diag.step": "Запрос к модели: turn (id хода), func, role, model, effort, step; in/cached/out/reasoning — токены; sys_chars, static_chars — размер системного промпта целиком и его стабильной части; tools_n, tools_chars — число и размер блока инструментов; prefix, sys_hash, tools_hash — хэши префикса, промпта и инструментов (при смене prefix кэш начинается заново); hist_msgs, hist_chars — сообщений и знаков в истории запроса; res_chars — накопленный размер результатов инструментов в ходе; release — инструменты отключены (закрывающий шаг).",
+    "prefix": "Стабильность префикса: changes — сколько раз менялся между ходами, sysChanges/toolsChanges/dynChanges — что именно (промпт, инструменты, меняющаяся часть), cachePctSame/cachePctChanged — доля кэша без смены и со сменой; sameShortGap — ходов с тем же префиксом и паузой до 5 минут, sameShortGapMissed — из них без кэша (префикс совпал, а кэша нет: причина не в префиксе), sameLongGap — тот же префикс, но пауза дольше; histShifts — сколько раз начало истории диалога сдвигалось (обрезка по лимиту сообщений) при короткой паузе.",
+    "diag.step": "Запрос к модели: turn (id хода), func, role, model, effort, step; in/cached/out/reasoning — токены; sys_chars, static_chars — размер системного промпта целиком и его стабильной части; tools_n, tools_chars — число и размер блока инструментов; prefix, sys_hash, tools_hash — хэши префикса, промпта и инструментов (при смене prefix кэш начинается заново); hist_msgs, hist_chars — сообщений и знаков в истории запроса; res_chars — накопленный размер результатов инструментов в ходе; release — инструменты отключены (закрывающий шаг); dyn_chars/dyn_hash — меняющаяся часть промпта (дата, «База данных»); static_head/tools_head — хэши первых 3500 знаков промпта и блока инструментов (то, что идёт в начале запроса); hist_first — хэш первого сообщения истории; gap_s — секунд с прошлого ответа модели той же функции (только шаг 1); ckey — хэш prompt_cache_key; ret — срок кэша, отправленный в API.",
     "diag.tool": "Вызов инструмента: name, ok, err (класс: bad_args, unknown_name, not_found, forbidden, disabled, rate_limit, timeout, network, too_large, exception, repeat_blocked, other), ms — длительность, res — размер результата в знаках, trunc — результат обрезан, repeat — тот же вызов уже был в ходе, repeat_err — после ошибки, dup — дубль чтения пропущен, args — хэш аргументов.",
     "diag.turn": "Итог хода: steps, stop (done, step_limit, error_streak, failed), tool_calls, tool_errors, blocked, dups, trunc, esc (причина эскалации), groups.",
     "usage.calls": "Журнал расхода: по записи на запрос к модели, usd — цена по каталогу (priced=false — цена не определена, usd=0).",

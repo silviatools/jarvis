@@ -9403,7 +9403,7 @@ function AiSwitchRow({ title, desc, on, onChange, testid }) {
 // Журнал читается только агрегатами; текст запросов сюда не попадает.
 const AICOST_DEFAULTS = {
   report: { enabled: false, weekday: 1, time: '09:00', periodDays: 7, sendIfNoChange: false, changePct: 20, mode: 'template' },
-  thresholds: { expensiveTurnUsd: 0.03, manySteps: 6, bigInputTokens: 20000, lowCachePct: 40, escalationPct: 15, backgroundPct: 40, reasoningPct: 40, fullSetPct: 30, expensiveModelIn: 2, toolsMorePerTurn: 0.3, toolFailPct: 15, stopPct: 5, prefixChangePct: 20 },
+  thresholds: { expensiveTurnUsd: 0.03, manySteps: 6, bigInputTokens: 20000, lowCachePct: 40, escalationPct: 15, backgroundPct: 40, reasoningPct: 40, fullSetPct: 30, expensiveModelIn: 2, toolsMorePerTurn: 0.3, toolFailPct: 15, stopPct: 5, prefixChangePct: 20, firstStepPct: 30 },
   view: { days: 7, top: 10, sections: { daily: true, roles: true, models: true, funcs: true, top: true, findings: true } },
   repeatFlag: false, sendText: false, comment: { dailyLimit: 10, maxChars: 1500 },
   diag: { enabled: true, retentionDays: 30, maxMb: 20 },
@@ -9416,7 +9416,7 @@ const AICOST_THRESHOLDS = [
   ['lowCachePct', 'Мало кэша, % ниже', '1'], ['escalationPct', 'Много эскалаций, % ходов', '1'], ['backgroundPct', 'Фон дорогой, % расхода', '1'],
   ['reasoningPct', 'Много рассуждений, % выхода', '1'], ['fullSetPct', 'Полный набор инструментов, % ходов', '1'],
   ['expensiveModelIn', 'Дорогая модель, $ за 1M входа', '0.1'], ['toolsMorePerTurn', 'Докруток tools_more на ход', '0.1'],
-  ['toolFailPct', 'Инструмент падает, % вызовов', '1'], ['stopPct', 'Остановки хода, % ходов', '1'], ['prefixChangePct', 'Префикс меняется, % ходов', '1'],
+  ['toolFailPct', 'Инструмент падает, % вызовов', '1'], ['stopPct', 'Остановки хода, % ходов', '1'], ['prefixChangePct', 'Префикс меняется, % ходов', '1'], ['firstStepPct', 'Первые шаги, % расхода чата', '1'],
 ];
 const AICOST_ERR_RU = { bad_args: 'неверные аргументы', unknown_name: 'неизвестное имя', not_found: 'не найдено', forbidden: 'нет доступа', disabled: 'выключено', rate_limit: 'лимит запросов', timeout: 'таймаут', network: 'сеть', too_large: 'слишком большой', exception: 'внутренняя ошибка', repeat_blocked: 'повтор заблокирован', other: 'другое' };
 const AICOST_STOP_RU = { done: 'нормальный конец', step_limit: 'лимит шагов', error_streak: 'ошибки подряд', failed: 'сбой' };
@@ -9682,6 +9682,30 @@ function AiCostSettings({ cfg, info, update, refresh }) {
   );
 }
 
+function AiCostFirstStep({ fs }) {
+  if (!fs || !fs.turns) return null;
+  const order = ['same', 'groups', 'pause', 'first', 'warm'];
+  return (
+    <div className="space-y-2" data-testid="aicost-first-step">
+      <div className="text-sm font-medium">Первый шаг хода и кэш</div>
+      <p className="text-xs text-[var(--text-muted)]" data-testid="aicost-first-step-sum">
+        Ходов чата: {fs.turns}. Первые шаги стоили {aiFmtUsd(fs.usd)} ({fs.sharePct}% расхода чата), кэша в них {fs.cachePct}%
+        {fs.laterCachePct != null ? ` против ${fs.laterCachePct}% на следующих шагах` : ''}. «Холодные» первые шаги: {aiFmtUsd(fs.coldUsd)}.
+      </p>
+      <div className="space-y-1">
+        {order.map(k => { const b = (fs.buckets || {})[k]; if (!b || !b.turns) return null; return (
+          <div key={k} className="flex items-baseline gap-2 text-xs rounded-lg border border-[var(--border)] px-2.5 py-1.5" data-testid={`aicost-first-${k}`}>
+            <span className="flex-1 min-w-0">{(fs.causes || {})[k] || k}</span>
+            <span className="text-[var(--text-subtle)] tabular-nums">{b.turns} ход.</span>
+            <span className="tabular-nums">{aiFmtUsd(b.usd)}</span>
+            {k !== 'warm' && <span className="text-[var(--text-subtle)] tabular-nums" title="верхняя граница экономии, не прогноз">до {aiFmtUsd(b.ceilingUsd)}</span>}
+          </div>); })}
+      </div>
+      <p className="text-[11px] text-[var(--text-subtle)]">«До …» — потолок экономии при полном попадании в кэш, а не прогноз: причины определены по паузе между ходами и набору групп инструментов.</p>
+    </div>
+  );
+}
+
 function AiCostDiag({ a, days }) {
   const d = a.diag || {};
   const [busy, setBusy] = React.useState(false);
@@ -9838,6 +9862,7 @@ function AiCostAnalysisBody({ data, setData }) {
                 : <div className="space-y-2">{a.top.map(c => <AiCostTurnCard key={c.id} card={c} info={infoFull} labels={info.labels} ask={ask} />)}</div>}
             </div>
           )}
+          <AiCostFirstStep fs={a.firstStep} />
           <div className="space-y-1" data-testid="aicost-quality">
             <div className="text-sm font-medium">Признаки проблем</div>
             <p className="text-xs text-[var(--text-muted)]">Ходов: {q.turns} · не завершено: {q.notFinished} · ошибок инструментов: {q.toolErrors} · эскалаций: {q.escalated} · повторов вопроса: {q.repeats} · шагов на ход: {q.avgSteps}</p>
@@ -10049,6 +10074,7 @@ function AiCostBlocks({ data, setData, settings, presets, assignments }) {
         <p className="text-[11px] text-[var(--text-subtle)]">
           Отключённые в «Навыках ассистента» инструменты не возвращаются ни при каком режиме. Если ассистент стал «не находить» нужное — выключите переключатель.
         </p>
+        <AiGroupsSticky cfg={cfg} defaults={defaults} groups={(cat && cat.toolGroups) || []} save={save} />
       </AssistantBlock>
 
       <AssistantBlock id="ai-cache" title="Кэш и промпт" subtitle="Порядок запроса под кэш OpenAI и журнал ходов">
@@ -10063,12 +10089,12 @@ function AiCostBlocks({ data, setData, settings, presets, assignments }) {
           on={cfg.turnLog !== false} onChange={v => save({ turnLog: v })} />
         <div>
           <label>Срок жизни кэша OpenAI</label>
-          <select value={cfg.cacheRetention || ''} onChange={e => save({ cacheRetention: e.target.value })} data-testid="ai-cache-retention">
-            <option value="">По умолчанию API (обычно 5–10 минут без запросов)</option>
+          <select value={cfg.cacheRetention === undefined ? '24h' : cfg.cacheRetention} onChange={e => save({ cacheRetention: e.target.value })} data-testid="ai-cache-retention">
+            <option value="24h">Расширенный, до 24 часов (по умолчанию)</option>
             <option value="in_memory">Короткий (в памяти)</option>
-            <option value="24h">Расширенный, до 24 часов</option>
+            <option value="">Не передавать (обычно 5–10 минут без запросов)</option>
           </select>
-          <p className="text-[11px] text-[var(--text-subtle)] mt-1">Если запросы идут реже, чем раз в 10 минут, обычный кэш успевает остыть. Расширенный поддерживают не все модели: если API откажет, запрос уйдёт без этого параметра. Эффект смотрите в «Анализ использования нейросетей» → доля кэша.</p>
+          <p className="text-[11px] text-[var(--text-subtle)] mt-1">Если запросы идут реже, чем раз в 10 минут, обычный кэш успевает остыть. Расширенный поддерживают не все модели: если API откажет, запрос уйдёт без этого параметра и до перезапуска сервера он для модели не повторяется. При расширенном сроке подготовленное начало запроса дольше хранится у провайдера. Эффект смотрите в «Анализ использования нейросетей» → доля кэша.</p>
         </div>
       </AssistantBlock>
 
@@ -10083,6 +10109,41 @@ function AiCostBlocks({ data, setData, settings, presets, assignments }) {
 }
 
 const AI_LOOP_DEFAULTS = { maxSteps: 8, sameCallRetries: 0, errorStop: 4, resultMaxChars: 30000, dedupeReads: true, validateArgs: true, finalAnswerOnLimit: true };
+
+const AI_GROUPS_DEFAULTS = { stickyMinutes: 10, baseGroups: [], keepAcrossDialogs: false };
+
+function AiGroupsSticky({ cfg, defaults, groups, save }) {
+  const g = { ...AI_GROUPS_DEFAULTS, ...((defaults && defaults.groupsSticky) || {}), ...(cfg.groupsSticky || {}) };
+  const set = (patch) => save({ groupsSticky: { ...g, ...patch } });
+  const optional = groups.filter(x => !x.always);
+  const toggle = (id) => set({ baseGroups: g.baseGroups.includes(id) ? g.baseGroups.filter(x => x !== id) : [...g.baseGroups, id] });
+  return (
+    <div className="space-y-3 pt-2 border-t border-[var(--border)]" data-testid="ai-groups-sticky">
+      <div>
+        <label>Сколько минут набор остаётся «липким»</label>
+        <input type="number" min="0" max="1440" value={g.stickyMinutes} data-testid="ai-groups-sticky-minutes"
+          onChange={e => { const v = parseInt(e.target.value, 10); if (!Number.isNaN(v)) set({ stickyMinutes: Math.max(0, Math.min(1440, v)) }); }} />
+        <p className="text-[11px] text-[var(--text-subtle)] mt-1">Подключённые группы сохраняются между ходами и только добавляются, а не пересобираются каждый раз — начало запроса совпадает, и кэш может сработать. По умолчанию 10 минут (как раньше), 0 — подбирать заново каждый ход. Чем дольше окно, тем больше инструментов уходит в запрос и тем дороже холодный ход.</p>
+      </div>
+      <AiSwitchRow title="Не сбрасывать набор при новом диалоге" testid="ai-groups-keep"
+        desc="Новый диалог после паузы начинается с набора прошлого, пока не прошло указанное окно. Имеет смысл вместе с расширенным сроком кэша."
+        on={g.keepAcrossDialogs} onChange={v => set({ keepAcrossDialogs: v })} />
+      {optional.length > 0 && (
+        <div>
+          <label>Всегда подключённые группы</label>
+          <div className="grid grid-cols-2 gap-x-3 gap-y-1 mt-1">
+            {optional.map(x => (
+              <label key={x.id} className="flex items-center gap-2 text-xs normal-case tracking-normal font-normal text-left justify-start">
+                <input type="checkbox" style={{ width: 'auto', flex: 'none' }} checked={g.baseGroups.includes(x.id)} onChange={() => toggle(x.id)} data-testid={`ai-groups-base-${x.id}`} /><span className="min-w-0">{x.title}</span>
+              </label>
+            ))}
+          </div>
+          <p className="text-[11px] text-[var(--text-subtle)] mt-1">Эти группы идут в каждом запросе: набор почти не меняется между ходами, но каждая группа добавляет 1–5 тыс. токенов. Выигрыш только если кэш реально срабатывает — проверьте по блоку «Первый шаг хода» в анализе.</p>
+        </div>
+      )}
+    </div>
+  );
+}
 
 function AiLoopSettings({ cfg, defaults, save }) {
   const loop = { ...AI_LOOP_DEFAULTS, ...((defaults && defaults.loop) || {}), ...(cfg.loop || {}) };

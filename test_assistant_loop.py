@@ -491,32 +491,39 @@ class PrefixTests(LoopBase):
 # ── Журнал: приватность, ротация, выгрузка ───────────────────────────────────
 
 class CacheRetentionTests(LoopBase):
-    def test_retention_is_off_by_default(self):
+    def setUp(self):
+        super().setUp()
+        jarvis._RETENTION_REFUSED.clear()
+        self.addCleanup(jarvis._RETENTION_REFUSED.clear)
+
+    def test_extended_retention_is_the_default(self):
         self.script(oai_text("a"))
         self.run_openai(make_app())
         body = self.sent[0][1]
         self.assertEqual(body.get("prompt_cache_key"), "jarvis-chat")
-        self.assertNotIn("prompt_cache_retention", body)
+        self.assertEqual(body.get("prompt_cache_retention"), "24h")
 
-    def test_retention_setting_is_sent_with_the_cache_key(self):
-        app = make_app()
-        app["settings"]["aiModels"]["cacheRetention"] = "24h"
-        self.script(oai_text("a"))
-        self.run_openai(app)
-        self.assertEqual(self.sent[0][1].get("prompt_cache_retention"), "24h")
+    def test_retention_can_be_switched_off_or_shortened(self):
+        for value, expect in (("", None), ("in_memory", "in_memory")):
+            app = make_app()
+            app["settings"]["aiModels"]["cacheRetention"] = value
+            self.sent.clear()
+            self.script(oai_text("a"))
+            self.run_openai(app)
+            self.assertEqual(self.sent[0][1].get("prompt_cache_retention"), expect, value)
 
     def test_no_retention_without_prompt_cache(self):
-        app = make_app()
-        app["settings"]["aiModels"]["cacheRetention"] = "24h"
         self.script(oai_text("a"))
-        self.run_openai(app, cache=False)
+        self.run_openai(make_app(), cache=False)
         self.assertNotIn("prompt_cache_retention", self.sent[0][1])
+        self.assertNotIn("prompt_cache_key", self.sent[0][1])
 
-    def test_unknown_value_is_dropped(self):
-        self.assertEqual(ai_usage.normalize({"aiModels": {"cacheRetention": "forever"}})["cacheRetention"], "")
-        self.assertEqual(ai_usage.normalize({"aiModels": {"cacheRetention": "24h"}})["cacheRetention"], "24h")
+    def test_unknown_value_falls_back_to_default(self):
+        self.assertEqual(ai_usage.normalize({"aiModels": {"cacheRetention": "forever"}})["cacheRetention"], "24h")
+        self.assertEqual(ai_usage.normalize({"aiModels": {"cacheRetention": ""}})["cacheRetention"], "")
+        self.assertEqual(ai_usage.normalize({})["cacheRetention"], "24h")
 
-    def test_api_refusal_retries_without_cache_params(self):
+    def test_api_refusal_retries_without_retention_keeps_cache_key_and_is_remembered(self):
         sent = []
         def post(url, *a, **kw):
             body = kw.get("json") or {}
@@ -527,12 +534,32 @@ class CacheRetentionTests(LoopBase):
                 return r
             return oai_text("ok")
         jarvis.requests.post = post
-        app = make_app()
-        app["settings"]["aiModels"]["cacheRetention"] = "24h"
-        res, _ = self.run_openai(app)
+        res, _ = self.run_openai(make_app())
         self.assertTrue(res)
         self.assertEqual(len(sent), 2)
         self.assertNotIn("prompt_cache_retention", sent[1])
+        self.assertEqual(sent[1].get("prompt_cache_key"), "jarvis-chat")
+        self.run_openai(make_app())
+        self.assertEqual(len(sent), 3)
+        self.assertNotIn("prompt_cache_retention", sent[2])
+
+    def test_responses_api_refusal_is_handled_the_same_way(self):
+        sent = []
+        def post(url, *a, **kw):
+            body = kw.get("json") or {}
+            sent.append((url, dict(body)))
+            if "prompt_cache_retention" in body:
+                r = R({"error": {"message": "Unknown parameter: 'prompt_cache_retention'."}}, False, 400)
+                return r
+            return R({"output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+                      "usage": {"input_tokens": 100, "output_tokens": 5}})
+        jarvis.requests.post = post
+        out = jarvis._responses_call(API_KEY, "gpt-6.1-terra", [{"role": "user", "content": "hi"}], [], "low", "jarvis-chat", retention="24h")
+        self.assertEqual(out["content"], "ok")
+        self.assertEqual(len(sent), 2)
+        self.assertNotIn("prompt_cache_retention", sent[1][1])
+        self.assertEqual(sent[1][1].get("prompt_cache_key"), "jarvis-chat")
+        self.assertIn("gpt-6.1-terra", jarvis._RETENTION_REFUSED)
 
 
 class PrivacyAndExportTests(LoopBase):

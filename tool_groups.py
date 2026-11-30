@@ -138,7 +138,23 @@ _sticky = {}
 _lock = threading.Lock()
 
 
+def configure(sticky_minutes=None):
+    """Сколько минут набор групп диалога остаётся «липким» (aiModels.groupsSticky.stickyMinutes). 0 — не помнить."""
+    global STICKY_TTL
+    if sticky_minutes is not None:
+        try:
+            STICKY_TTL = max(0, int(sticky_minutes)) * 60
+        except (TypeError, ValueError):
+            pass
+
+
+def known_groups(names) -> set:
+    return {g for g in (names or ()) if g in GROUPS}
+
+
 def sticky(chat_id) -> set:
+    if STICKY_TTL <= 0:
+        return set()
     with _lock:
         ts, groups = _sticky.get(chat_id, (0, set()))
         if time.time() - ts > STICKY_TTL:
@@ -148,7 +164,7 @@ def sticky(chat_id) -> set:
 
 
 def remember(chat_id, groups: set):
-    if chat_id is None:
+    if chat_id is None or STICKY_TTL <= 0:
         return
     with _lock:
         _sticky[chat_id] = (time.time(), set(groups) - set(ALWAYS))
@@ -159,7 +175,7 @@ def forget(chat_id):
         _sticky.pop(chat_id, None)
 
 
-def pick(text: str, *, chat_id=None, has_files: bool = False, anchor: str = "", extra: set = None) -> set:
+def pick(text: str, *, chat_id=None, has_files: bool = False, anchor: str = "", extra: set = None, base=None) -> set:
     """Набор групп для хода. text — сообщение пользователя; anchor — подпись якоря ответа (письмо/отчёт «Учёбы»)."""
     t = (text or "").lower()
     found = {g for g, rx in _KW.items() if rx.search(t)}
@@ -178,9 +194,10 @@ def pick(text: str, *, chat_id=None, has_files: bool = False, anchor: str = "", 
     for g in list(found):
         found |= set(IMPLIES.get(g, []))
     found |= set(extra or ())
-    if not found:
+    base = known_groups(base)
+    if not found and not base:
         found = {"bot"}
-    return found | set(ALWAYS)
+    return found | base | set(ALWAYS)
 
 
 def filter_tools(tools: list, groups: set) -> list:

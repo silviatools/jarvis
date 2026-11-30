@@ -7268,6 +7268,14 @@ _LIMIT_ERRORS = re.compile(r"reasoning|prompt_cache|unrecognized|unsupported|unk
 _TOOLS_EFFORT_ERROR = re.compile(r"function tools|/v1/responses", re.I)
 
 
+_RETENTION_REFUSED = set()   # модели, для которых API отказал в prompt_cache_retention: больше не посылаем, пока сервер не перезапущен
+_RETENTION_ERR = re.compile(r"prompt_cache_retention", re.I)
+
+
+def _retention_for(model: str, retention: str) -> str:
+    return "" if (not retention or model in _RETENTION_REFUSED) else retention
+
+
 def _openai_extras(model: str, effort: str, cache_key: str = "", retention: str = "") -> dict:
     """Необязательные параметры запроса: уровень рассуждений (только там, где модель его принимает) и ключ кэша."""
     extra = {}
@@ -7276,7 +7284,7 @@ def _openai_extras(model: str, effort: str, cache_key: str = "", retention: str 
         extra["reasoning_effort"] = eff
     if cache_key:
         extra["prompt_cache_key"] = cache_key
-        if retention:
+        if _retention_for(model, retention):
             extra["prompt_cache_retention"] = retention
     return extra
 
@@ -7290,7 +7298,12 @@ def _openai_post(api_key: str, body: dict, timeout: int = 60):
             msg = (r.json().get("error") or {}).get("message") or ""
         except Exception:
             msg = ""
-        if _LIMIT_ERRORS.search(msg) and not _TOOLS_EFFORT_ERROR.search(msg):
+        if "prompt_cache_retention" in body and _RETENTION_ERR.search(msg):
+            _RETENTION_REFUSED.add(body.get("model"))
+            print(f"  openai: срок кэша не принят ({msg[:120]}) — повтор без него, для {body.get('model')} больше не шлём", flush=True)
+            body = {k: v for k, v in body.items() if k != "prompt_cache_retention"}
+            r = requests.post(OPENAI_CHAT_URL, headers=headers, json=body, timeout=timeout)
+        elif _LIMIT_ERRORS.search(msg) and not _TOOLS_EFFORT_ERROR.search(msg):
             print(f"  openai: параметры рассуждений/кэша не приняты ({msg[:120]}) — повтор без них", flush=True)
             body = {k: v for k, v in body.items() if k not in ("reasoning_effort", "prompt_cache_key", "prompt_cache_retention")}
             r = requests.post(OPENAI_CHAT_URL, headers=headers, json=body, timeout=timeout)
@@ -7338,17 +7351,21 @@ def _responses_call(api_key: str, model: str, messages: list, tools: list, effor
         body["reasoning"] = {"effort": effort}
     if cache_key:
         body["prompt_cache_key"] = cache_key
-        if retention:
+        if _retention_for(model, retention):
             body["prompt_cache_retention"] = retention
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
     try:
         r = requests.post(OPENAI_RESPONSES_URL, headers=headers, json=body, timeout=timeout)
-        if r.status_code == 400 and "prompt_cache_key" in body:
+        if r.status_code == 400 and ("prompt_cache_key" in body or "prompt_cache_retention" in body):
             try:
                 msg = (r.json().get("error") or {}).get("message") or ""
             except Exception:
                 msg = ""
-            if "prompt_cache" in msg:
+            if "prompt_cache_retention" in body and _RETENTION_ERR.search(msg):
+                _RETENTION_REFUSED.add(model)
+                body.pop("prompt_cache_retention", None)
+                r = requests.post(OPENAI_RESPONSES_URL, headers=headers, json=body, timeout=timeout)
+            elif "prompt_cache" in msg:
                 body.pop("prompt_cache_key")
                 body.pop("prompt_cache_retention", None)
                 r = requests.post(OPENAI_RESPONSES_URL, headers=headers, json=body, timeout=timeout)
@@ -7496,6 +7513,9 @@ def _check_args(inp: dict, schema: dict) -> dict:
     if invalid:
         out["invalid"] = invalid
     return out
+
+
+_LAST_RESPONSE = {}   # (func, model) → время последнего ответа модели: пауза между ходами для журнала диагностики
 
 
 class _TurnState:
@@ -7803,7 +7823,9 @@ class _TurnState:
             tj = json.dumps(tools, ensure_ascii=False, default=str)
             self._pfx[key] = {"sys_chars": len(static) + len(dynamic), "static_chars": len(static), "tools_n": len(tools), "tools_chars": len(tj),
                               "sys_hash": ai_diag.text_hash(static), "tools_hash": ai_diag.text_hash(tj),
-                              "prefix": ai_diag.text_hash(static + "\n" + tj)}
+                              "prefix": ai_diag.text_hash(static + "\n" + tj),
+                              "dyn_chars": len(dynamic), "dyn_hash": ai_diag.text_hash(dynamic),
+                              "static_head": ai_diag.text_hash(static[:3500]), "tools_head": ai_diag.text_hash(tj[:3500])}
         return self._pfx[key]
 
     def diag_step(self, usage: dict, convo: list):
@@ -7814,10 +7836,17 @@ class _TurnState:
             info = self._prefix_info()
             hist = sum(_msg_chars(m) for m in convo)
             self.out["hist_msgs"] = len(convo)
+            now = time.time()
+            last = _LAST_RESPONSE.get((self.func, self.model))
+            _LAST_RESPONSE[(self.func, self.model)] = now
+            gap = round(now - last) if (last and self.step == 1) else None
             ai_diag.record("step", turn=ai_usage.current_turn_id() if ai_usage else "", func=self.func, role=self.role, model=self.model,
                            effort=self.effort or "", step=self.step, **{"in": u.get("in", 0)}, cached=u.get("cached", 0), out=u.get("out", 0),
                            reasoning=u.get("reasoning", 0), hist_msgs=len(convo), hist_chars=hist, res_chars=self.res_chars,
-                           cache=bool(self.cache), compact=bool(self.compact), grp=self.groups is not None, release=self.release or None, **info)
+                           cache=bool(self.cache), compact=bool(self.compact), grp=self.groups is not None, release=self.release or None,
+                           hist_first=ai_diag.text_hash(json.dumps(convo[0], ensure_ascii=False, default=str)[:4000]) if convo else None,
+                           gap_s=gap, ckey=ai_diag.text_hash("jarvis-" + self.func) if self.cache else None,
+                           ret=(_retention_for(self.model, self.retention) if (self.cache and self.provider == "openai") else None) or None, **info)
         except Exception as e:
             print(f"  ai diag step: {e.__class__.__name__}", flush=True)
 
@@ -8263,7 +8292,10 @@ def _assistant_chat_turn(token: str, chat_id, text: str, images: list, message_i
     # Новый диалог — первое сообщение после паузы/сброса: название придумываем по нему,
     # пока основной ответ готовится (параллельно, чтобы не добавлять ожидания).
     is_new = not history or tg_bot.current_dialog(chat_id) is None
-    if is_new and tool_groups:
+    gcfg = cfg.get("groupsSticky") or {}
+    if tool_groups:
+        tool_groups.configure(gcfg.get("stickyMinutes"))
+    if is_new and tool_groups and not gcfg.get("keepAcrossDialogs"):
         tool_groups.forget(chat_id)
     title_box = {}
     title_thread = None
@@ -8326,7 +8358,7 @@ def _assistant_chat_turn(token: str, chat_id, text: str, images: list, message_i
         if browse_note:
             extra_groups.add("browse")
         groups = tool_groups.pick(text, chat_id=chat_id, has_files=has_files, anchor=dlg.get("title") or "",
-                                  extra=extra_groups or None)
+                                  extra=extra_groups or None, base=gcfg.get("baseGroups"))
     stats = {"esc": esc_reason}
     if cost_review:
         try:
