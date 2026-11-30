@@ -163,6 +163,11 @@ except Exception as _e:
     plan_skill = None
     print(f"NOTE: plan_skill disabled: {_e}", flush=True)
 try:
+    import cost_review
+except Exception as _e:
+    cost_review = None
+    print(f"NOTE: cost_review disabled: {_e}", flush=True)
+try:
     import health_skill
 except Exception as _e:
     health_skill = None
@@ -492,7 +497,7 @@ def subscriber_name(subs: dict, chat_id) -> str:
 # entry in data.settings.notifyRouting receives NOTHING (default-deny). Anyone
 # who messages the bot is auto-subscribed with zero categories; an owner has
 # to explicitly opt them into each category from Settings → Маршрутизация.
-NOTIFICATION_CATEGORIES = {"chores", "boss", "holidays", "debts", "diet", "checklist", "tasks", "backup", "english", "health", "study", "parking"}
+NOTIFICATION_CATEGORIES = {"chores", "boss", "holidays", "debts", "diet", "checklist", "tasks", "backup", "english", "health", "study", "parking", "aicost"}
 
 
 def recipients_for(app_data: dict, subs: dict, category: str) -> list:
@@ -1233,7 +1238,7 @@ def build_backup_zip() -> bytes:
                       "jarvis_study_chats_state.json", "jarvis_anchors.json", "jarvis_market.json", "jarvis_market_pc.json", "jarvis_moodle_reports.json", "jarvis_browse.json", "jarvis_wb_pickup.json", "jarvis_ozon_pickup.json", "jarvis_tg_history.sqlite3",
                       "jarvis_webpush.json", "jarvis_tg_watch.json", "jarvis_mail.json", "jarvis_plan_tasks.json", "jarvis_ai_usage.jsonl", "jarvis_routes.json", "jarvis_health_drafts.json",
                       "jarvis_newspaper_cache.json", "jarvis_newspaper_state.json", "jarvis_newspaper_latest.html",
-                      "jarvis_newspaper_latest.pdf", "jarvis_newspaper_latest.png", "jarvis_card_ledger.json", "jarvis_study_journals.json", "jarvis_cars.json", "jarvis_notes.json"}
+                      "jarvis_newspaper_latest.pdf", "jarvis_newspaper_latest.png", "jarvis_card_ledger.json", "jarvis_study_journals.json", "jarvis_cars.json", "jarvis_notes.json", "jarvis_ai_review.json"}
 
         # 1. Project code — every file directly in the script's directory
         #    (skips subdirectories, e.g. .git, so no VCS history is dragged in;
@@ -6977,6 +6982,14 @@ def _parking_owner_ok() -> bool:
     return bool(tg_user and tg_user.is_owner_chat(getattr(ctx, "chat_id", None)))
 
 
+def _aicost_owner_ok() -> bool:
+    """Расход и настройки анализа — данные владельца. Сайт (нет контекста чата) и его личный чат — да."""
+    ctx = tg_bot.get_ctx() if tg_bot else None
+    if ctx is None:
+        return True
+    return bool(tg_user and tg_user.is_owner_chat(getattr(ctx, "chat_id", None)))
+
+
 def _prompt_sections(app, with_tg: bool, groups) -> str:
     st = (app or {}).get("telegramSkills")
 
@@ -6996,6 +7009,7 @@ def _prompt_sections(app, with_tg: bool, groups) -> str:
         + (tg_watch_skill.prompt_section(st) if tg_watch_skill and with_tg and on("tg_watch") else "")
         + (mail_skill.prompt_section(st) if mail_skill and on("mail") else "")
         + (plan_skill.prompt_section(st) if plan_skill and on("plan") else "")
+        + (cost_review.prompt_section(st) if cost_review and on("ai_cost") and _aicost_owner_ok() else "")
         + (health_skill.prompt_section(st) if health_skill and on("health") else "")
         + (route_skill.prompt_section(st) if on("routes") else "")
         + (notes_docs.prompt_section(st) if on("notes") else "")
@@ -7084,6 +7098,10 @@ def execute_assistant_tool(name: str, inp: dict, app: dict, site_url: str, with_
         return cars_parking.execute(name, inp, app, (app or {}).get("telegramSkills"))
     if health_skill and name in health_skill.TOOL_NAMES:
         return health_skill.execute(name, inp, app, tg_bot.get_ctx() if tg_bot else None, getattr(_plan_scope, "on", False))
+    if cost_review and name in cost_review.TOOL_NAMES:
+        if not _aicost_owner_ok():
+            return {"error": "Анализ расходов ИИ доступен только владельцу."}
+        return cost_review.execute(name, inp, app, _aicost_env(app))
     if plan_skill and name in plan_skill.TOOL_NAMES:
         ctx = tg_bot.get_ctx() if tg_bot else None
         return plan_skill.execute(name, inp, (app or {}).get("telegramSkills"), getattr(ctx, "chat_id", None),
@@ -7378,11 +7396,12 @@ def _openai_step(api_key: str, model: str, effort: str, messages: list, tools: l
             "raw_content": message.get("content")}
 
 
-def _log_call(provider: str, model: str, role: str, func: str, effort: str, usage: dict, step: int = 0):
+def _log_call(provider: str, model: str, role: str, func: str, effort: str, usage: dict, step: int = 0, meta: dict = None):
     if not ai_usage:
         return
     try:
-        ai_usage.record_call(provider=provider, model=model, role=role, func=func, effort=effort, usage=usage, step=step)
+        ai_usage.record_call(provider=provider, model=model, role=role, func=func, effort=effort, usage=usage, step=step,
+                             **(meta or {}))
     except Exception as e:
         print(f"  ai usage: {e}", flush=True)
 
@@ -7406,7 +7425,8 @@ class _TurnState:
         self.seen = {}
         self.out = out if out is not None else {}
         self.out.update(steps=0, tool_errors=0, tools=[], tools_more=0, esc=self.out.get("esc", ""), model=model, role=role, func=func,
-                        ok=False, confirm=False, groups=sorted(self.groups) if self.groups else [])
+                        ok=False, confirm=False, groups=sorted(self.groups) if self.groups else [],
+                        grp=self.groups is not None)
         self._tools = None
         self._sys = None
         self.release = False
@@ -7425,6 +7445,16 @@ class _TurnState:
 
     def names(self) -> set:
         return {t["name"] for t in self.tools()}
+
+    def call_meta(self) -> dict:
+        """Размеры запроса для журнала (только числа): сколько инструментов ушло, длина системного промпта, режим кэша."""
+        try:
+            static, dynamic = self._parts()
+            sys_n = len(static) + len(dynamic)
+        except Exception:
+            sys_n = 0
+        return {"tools_n": 0 if self.release else len(self.tools()), "sys_n": sys_n, "grp": self.groups is not None,
+                "cache": bool(self.cache), "compact": bool(self.compact)}
 
     def _reset(self):
         self._tools = None
@@ -7595,7 +7625,7 @@ def _assistant_loop_claude(history: list, api_key: str, model: str, app: dict, s
 
         resp = r.json()
         if ai_usage:
-            _log_call("claude", ts.model, role, func, "", ai_usage.usage_from_claude(resp.get("usage")), ts.step)
+            _log_call("claude", ts.model, role, func, "", ai_usage.usage_from_claude(resp.get("usage")), ts.step, ts.call_meta())
         content = resp.get("content", [])
         tool_uses = [b for b in content if b.get("type") == "tool_use"]
         texts = "\n".join(b.get("text", "") for b in content if b.get("type") == "text").strip()
@@ -7654,7 +7684,7 @@ def _assistant_loop_openai(history: list, api_key: str, model: str, app: dict, s
         res = _openai_step(api_key, ts.model, ts.effort, ts.openai_system() + convo,
                            [] if ts.release else ts.openai_tools(), ("jarvis-" + func) if cache else "")
         if ai_usage:
-            _log_call("openai", ts.model, role, func, res["effort"], ai_usage.usage_from_openai(res["usage"]), ts.step)
+            _log_call("openai", ts.model, role, func, res["effort"], ai_usage.usage_from_openai(res["usage"]), ts.step, ts.call_meta())
         tool_calls = res["tool_calls"]
         if not tool_calls:
             part = res["content"]
@@ -7885,7 +7915,8 @@ def _record_turn(stats: dict, cfg: dict, func: str, text: str, chat_id=None):
                              ok=stats.get("ok", False), tool_errors=stats.get("tool_errors", 0), tools=stats.get("tools"),
                              escalated=stats.get("esc") or "", groups=stats.get("groups"), tools_more=stats.get("tools_more", 0),
                              confirm=stats.get("confirm", False), chat=chat_id, text=text, log_text=bool(cfg.get("turnLog")),
-                             usd=ai_usage.turn_cost_usd())
+                             usd=ai_usage.turn_cost_usd(), grouped=stats.get("grp"), repeat=bool(stats.get("repeat")),
+                             selfreview=any(str(t).startswith("ai_cost_") for t in stats.get("tools") or []))
     except Exception as e:
         print(f"  ai usage turn: {e}", flush=True)
 
@@ -7999,6 +8030,11 @@ def _assistant_chat_turn(token: str, chat_id, text: str, images: list, message_i
         groups = tool_groups.pick(text, chat_id=chat_id, has_files=has_files, anchor=dlg.get("title") or "",
                                   extra=extra_groups or None)
     stats = {"esc": esc_reason}
+    if cost_review:
+        try:
+            stats["repeat"] = cost_review.note_user_text(chat_id, archive_text or text, cost_review.config(app)["repeatFlag"])
+        except Exception as e:
+            print(f"  ai cost repeat flag: {e.__class__.__name__}", flush=True)
 
     def log_text():
         # Ход про медицинские документы или ответ сайту: текст сообщения в журнал ходов не пишем.
@@ -8175,7 +8211,75 @@ def _assistant_tool_list(app, with_tg: bool) -> list:
         (route_skill.TOOLS if route_skill.skill_on((app or {}).get("telegramSkills")) and
          (not tg_bot or tg_bot.get_ctx() is None or (tg_user and tg_user.is_owner_chat(tg_bot.get_ctx().chat_id))) else []) + \
         (notes_docs.TOOLS if notes_docs.skill_on((app or {}).get("telegramSkills")) else []) + \
-        (cars_parking.TOOLS if cars_parking.skill_on((app or {}).get("telegramSkills")) and _parking_owner_ok() else [])
+        (cars_parking.TOOLS if cars_parking.skill_on((app or {}).get("telegramSkills")) and _parking_owner_ok() else []) + \
+        (cost_review.TOOLS if cost_review and cost_review.skill_on((app or {}).get("telegramSkills")) and _aicost_owner_ok() else [])
+
+
+def _aicost_llm(app):
+    """Модель роли «Фоновая» для комментария/пересказа анализа расходов. None — ключа нет. Цена вызова возвращается и добавляется к ходу."""
+    conf = _ai_conf(app or {}, "background")
+    if not conf:
+        return None
+
+    def call(system: str, user: str, max_tokens: int = 700) -> dict:
+        token = ai_usage.open_turn() if ai_usage else None
+        try:
+            text = _llm_text(conf, system, user, max_tokens=max_tokens, timeout=60, func=cost_review.SELF_FUNC)
+            usd = ai_usage.turn_cost_usd() if ai_usage else None
+        finally:
+            if token is not None:
+                ai_usage.close_turn(token)
+        if ai_usage and usd:
+            ai_usage._note_turn(usd)
+        return {"text": text, "usd": usd, "model": conf[2]}
+    return call
+
+
+def _aicost_send(text: str) -> int:
+    """Отчёт — получателям категории «Расход ИИ» (Настройки → Маршрутизация). → сколько чатов получили."""
+    token = get_token()
+    if not (token and tg_bot):
+        return 0
+    app = load_app_data() or {}
+    sent = 0
+    for cid in recipients_for(app, load_subscribers(), cost_review.CATEGORY):
+        try:
+            if tg_bot.send_text(token, cid, text):
+                sent += 1
+        except Exception as e:
+            print(f"  ai cost report {cid}: {e.__class__.__name__}", flush=True)
+    return sent
+
+
+def _aicost_save_config(cfg: dict):
+    with APP_DATA_LOCK:
+        app = load_app_data() or {}
+        app[cost_review.CONFIG_KEY] = cfg
+        save_app_data(app)
+
+
+def _aicost_routing() -> dict:
+    app = load_app_data() or {}
+    n = len(recipients_for(app, load_subscribers(), cost_review.CATEGORY))
+    return {"category": cost_review.CATEGORY, "recipients": n,
+            "hint": "" if n else "Никто не получит отчёт: включите «Расход ИИ» для чата в Настройки → Маршрутизация."}
+
+
+def _aicost_env(app) -> dict:
+    return {"llm": _aicost_llm(app), "send": _aicost_send, "save_config": _aicost_save_config, "routing": _aicost_routing,
+            "in_plan": bool(getattr(_plan_scope, "on", False))}
+
+
+def _aicost_tick(now_msk_=None):
+    if not cost_review:
+        return
+
+    def llm(system: str, user: str, max_tokens: int = 600) -> dict:
+        fn = _aicost_llm(load_app_data())
+        if fn is None:
+            raise RuntimeError("нет ключа ИИ для роли «Фоновая»")
+        return fn(system, user, max_tokens)
+    cost_review.tick(load_app_data, _aicost_send, llm, now_msk_)
 
 
 def assistant_skills_catalog() -> list:
@@ -8192,6 +8296,7 @@ def assistant_skills_catalog() -> list:
         + (tg_watch_skill.SKILLS if tg_watch_skill else [])
         + (mail_skill.SKILLS if mail_skill else [])
         + (plan_skill.SKILLS if plan_skill else [])
+        + (cost_review.SKILLS if cost_review else [])
         + (health_skill.SKILLS if health_skill else [])
         + route_skill.SKILLS
         + moodle_skill.SKILLS
@@ -8633,6 +8738,7 @@ def _plan_run_task(task: dict, token: str, chat) -> str:
     cfg = _ai_models_cfg(app)
     groups = tool_groups.pick(task["title"] + " " + task["text"]) if (tool_groups and cfg.get("toolGroups")) else None
     turn = {"esc": esc_reason}
+    cost_token = ai_usage.open_turn() if ai_usage else None
     try:
         answer, _ = loop_fn([{"role": "user", "content": task_text}],
                             api_key, model, app, site_url, with_tg, extra_system=PLAN_RUN_PROMPT, max_steps=14,
@@ -8643,6 +8749,8 @@ def _plan_run_task(task: dict, token: str, chat) -> str:
         if tg_bot:
             tg_bot.set_ctx(None)
         _record_turn(turn, cfg, "plan_task", task_text)
+        if cost_token is not None:
+            ai_usage.close_turn(cost_token)
     if answer is None:
         raise _AssistantError("Не уложился в отведённые шаги.")
     return answer
@@ -8766,6 +8874,7 @@ def _study_brief_worker(app, snap, conf, token, chats, key):
     provider, api_key, model, site_url = conf[:4]
     cfg = _ai_models_cfg(app)
     turn = {}
+    cost_token = ai_usage.open_turn() if ai_usage else None
     owner_chats = [c for c in chats if tg_user and tg_user.is_owner_chat(c)]
     with_tg = bool(owner_chats)
     chats = owner_chats or chats          # личные переписки — только в личный чат владельца
@@ -8819,6 +8928,8 @@ def _study_brief_worker(app, snap, conf, token, chats, key):
         _brief_scope.allow_max = False
         _study_brief_running.discard(key)
         _record_turn(turn, cfg, "study_brief", snap.get("title") or "")
+        if cost_token is not None:
+            ai_usage.close_turn(cost_token)
     title = f"Задача: {snap['title'][:40]}"
     for cid in chats:
         try:
@@ -9530,6 +9641,10 @@ def notifier_loop():
             _plan_tick()
         except Exception as e:
             print(f"plan tick error: {e.__class__.__name__}: {e}", flush=True)
+        try:
+            threading.Thread(target=_aicost_tick, daemon=True, name="aicost-tick").start()
+        except Exception as e:
+            print(f"ai cost tick error: {e.__class__.__name__}: {e}", flush=True)
         try:
             _wb_pickup_tick()
         except Exception as e:
@@ -10438,6 +10553,7 @@ def handle_tablet_turn(text: str, session_id: str, history_in=None) -> dict:
     # Узкий набор поверх skill_on: выключенный навык в список не попадает. Личный Telegram с планшета не зовём.
     groups = {"core", "plan", "weather"}
     stats = {"esc": esc_reason}
+    cost_token = ai_usage.open_turn() if ai_usage else None
     try:
         answer, nav_links = loop_fn(
             turn, api_key, model, app, site_url, False,
@@ -10447,9 +10563,13 @@ def handle_tablet_turn(text: str, session_id: str, history_in=None) -> dict:
     except _AssistantError as e:
         stats["ok"] = False
         _record_turn(stats, cfg, "voice", text, "tablet")
+        if cost_token is not None:
+            ai_usage.close_turn(cost_token)
         msg = tablet_sanitize(str(e))
         return {"ok": False, "error": msg, "text": msg}
     _record_turn(stats, cfg, "voice", text, "tablet")
+    if cost_token is not None:
+        ai_usage.close_turn(cost_token)
     if answer is None:
         answer = "Не разобрался за отведённое число шагов — попробуйте переформулировать."
     answer = tablet_sanitize(answer)
@@ -12724,6 +12844,8 @@ class JarvisHandler(SimpleHTTPRequestHandler):
             by = (q.get("by") or ["day"])[0]
             self._json(200, ai_usage.summary(days, by if by in ("day", "model", "func", "role") else "day") if ai_usage
                        else {"lines": [], "total": {}, "quality": {}, "error": "Журнал расхода на сервере недоступен."})
+        elif route.startswith("/api/aicost/"):
+            self._aicost_get(route)
         elif route == "/api/plan/tasks":
             self._json(200, {"tasks": plan_skill.list_tasks(), **plan_skill.summary()} if plan_skill
                        else {"tasks": [], "active": 0, "total": 0, "error": "Планирование на сервере недоступно."})
@@ -12985,6 +13107,8 @@ class JarvisHandler(SimpleHTTPRequestHandler):
             self._mail_post(route)
         elif route == "/api/ai/usage":
             self._ai_usage_post()
+        elif route.startswith("/api/aicost/"):
+            self._aicost_post(route)
         elif route.startswith("/api/plan/"):
             self._plan_post(route)
         elif route == "/api/moodle/tool":
@@ -14711,6 +14835,80 @@ class JarvisHandler(SimpleHTTPRequestHandler):
         except Exception as e:
             self._json(200, {"ok": False, "error": mail_skill.redact(f"{e.__class__.__name__}: {e}")})
 
+    def _aicost_get(self, route: str):
+        """Анализ использования нейросетей: сводка периода, карточка хода, состояние отчёта, инструменты для голоса."""
+        if not (cost_review and ai_usage):
+            self._json(200, {"ok": False, "error": "Анализ расходов на сервере недоступен."})
+            return
+        q = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+        app = load_app_data() or {}
+        cfg = cost_review.config(app)
+        try:
+            if route == "/api/aicost/tools":
+                self._json(200, cost_review.voice_payload(app.get("telegramSkills")) if _aicost_owner_ok() else {"tools": [], "prompt": ""})
+            elif route == "/api/aicost/analysis":
+                try:
+                    days = int((q.get("days") or [cfg["view"]["days"]])[0])
+                    top = int((q.get("top") or [cfg["view"]["top"]])[0])
+                except ValueError:
+                    days, top = cfg["view"]["days"], cfg["view"]["top"]
+                a = cost_review.analyze(days, cfg, top=top)
+                conf = _ai_conf(app, "background")
+                model = conf[2] if conf else ""
+                st = cost_review.load_state()
+                self._json(200, {
+                    "ok": True, "config": cfg, "analysis": a, "labels": cost_review.FUNC_LABELS, "escRu": cost_review.ESC_RU,
+                    "skillOn": cost_review.skill_on(app.get("telegramSkills")), "routing": _aicost_routing(),
+                    "comment": {"model": model, "estimateUsd": cost_review.estimate_comment_usd(model) if model else None,
+                                "hasKey": bool(conf), "usedToday": len(cost_review._recent_comments(st, time.time())),
+                                "dailyLimit": cfg["comment"]["dailyLimit"]},
+                    "turnLog": bool(ai_usage.normalize(app.get("settings") or {}).get("turnLog")),
+                    "lastReport": {k: v for k, v in (st.get("lastReport") or {}).items() if k != "digest"} or None,
+                    "next": cost_review._next_report(cfg),
+                })
+            elif route == "/api/aicost/turn":
+                card = cost_review.find_card((q.get("id") or [""])[0])
+                self._json(200, {"ok": True, "card": cost_review.public_card(card, cfg)} if card
+                           else {"ok": False, "error": "Ход не найден (журнал хранит до 120 дней)."})
+            else:
+                self._json(404, {"error": "not found"})
+        except Exception as e:
+            self._json(200, {"ok": False, "error": f"{e.__class__.__name__}: {e}"})
+
+    def _aicost_post(self, route: str):
+        """Комментарий ИИ «как исправить», отчёт сейчас и вызов инструментов голосовым ассистентом."""
+        if not (cost_review and ai_usage):
+            self._json(200, {"ok": False, "error": "Анализ расходов на сервере недоступен."})
+            return
+        length = self._content_length() or 0
+        if length > 32 * 1024:
+            self._json(413, {"error": "body too large"})
+            return
+        try:
+            payload = json.loads(self.rfile.read(length) or b"{}") if length else {}
+        except Exception as e:
+            self._json(400, {"error": str(e)})
+            return
+        payload = payload if isinstance(payload, dict) else {}
+        app = load_app_data() or {}
+        try:
+            if route == "/api/aicost/tool":
+                name = payload.get("name")
+                if name not in cost_review.TOOL_NAMES:
+                    self._json(400, {"error": "unknown tool"})
+                else:
+                    self._json(200, execute_assistant_tool(name, payload.get("input") or {}, app, "", False))
+            elif route == "/api/aicost/explain":
+                scope = {"turn": str(payload["turnId"])} if payload.get("turnId") else {"days": payload.get("days")}
+                self._json(200, cost_review.explain_ai(app, scope, _aicost_llm(app)))
+            elif route == "/api/aicost/report":
+                res = cost_review.run_report(app, _aicost_send, _aicost_llm(app), force=True, deliver=bool(payload.get("send")))
+                self._json(200, {k: v for k, v in res.items() if k != "digest"})
+            else:
+                self._json(404, {"error": "not found"})
+        except Exception as e:
+            self._json(200, {"ok": False, "error": f"{e.__class__.__name__}: {e}"})
+
     def _ai_usage_post(self):
         """Расход браузерного ассистента (запросы к OpenAI идут напрямую из браузера) — в общий журнал."""
         length = self._content_length() or 0
@@ -14729,10 +14927,11 @@ class JarvisHandler(SimpleHTTPRequestHandler):
             u = ai_usage.usage_from_openai(payload.get("usage"))
             ai_usage.record_call(provider="openai", model=str(payload.get("model") or "")[:80], role=str(payload.get("role") or "main")[:20],
                                  func=str(payload.get("func") or "voice")[:20], effort=str(payload.get("effort") or "")[:12], usage=u,
-                                 step=int(payload.get("step") or 0), source="browser")
+                                 step=int(payload.get("step") or 0), source="browser", turn_id=str(payload.get("turn_id") or "")[:40])
             if payload.get("turn"):
                 ai_usage.record_turn(func="voice", role=str(payload.get("role") or "main")[:20], model=str(payload.get("model") or "")[:80],
-                                     steps=int(payload.get("steps") or 0), ok=bool(payload.get("ok", True)), log_text=False)
+                                     steps=int(payload.get("steps") or 0), ok=bool(payload.get("ok", True)), log_text=False,
+                                     turn_id=str(payload.get("turn_id") or "")[:40])
             self._json(200, {"ok": True})
         except Exception as e:
             self._json(200, {"ok": False, "error": str(e)})

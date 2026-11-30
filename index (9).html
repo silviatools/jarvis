@@ -2202,6 +2202,7 @@ const NOTIFICATION_CATEGORIES = [
   { id: 'health',    label: 'Здоровье' },
   { id: 'study',     label: 'Учеба' },
   { id: 'parking',   label: 'Парковка' },
+  { id: 'aicost',    label: 'Расход ИИ' },
 ];
 
 // ── MSK time helpers ─────────────────────────────────────────────────────
@@ -8335,6 +8336,7 @@ function AssistantSkillsCard({ data, setData, embedded }) {
     routeToolsLoadedAt = 0;
     moodleToolsLoadedAt = 0;
     parkingToolsLoadedAt = 0;
+    aicostToolsLoadedAt = 0;
   };
   const riskLabel = { read: 'чтение', create: 'создаёт файлы', write: 'действия с подтверждением', danger: 'опасно' };
   const riskCls = {
@@ -9396,6 +9398,384 @@ function AiSwitchRow({ title, desc, on, onChange, testid }) {
   );
 }
 
+// ── Анализ использования нейросетей (cost_review.py на сервере) ──────────────────────────
+// Настройки — data.aiCostReview (обычная синхронизация, свежее побеждает по updatedAt).
+// Журнал читается только агрегатами; текст запросов сюда не попадает.
+const AICOST_DEFAULTS = {
+  report: { enabled: false, weekday: 1, time: '09:00', periodDays: 7, sendIfNoChange: false, changePct: 20, mode: 'template' },
+  thresholds: { expensiveTurnUsd: 0.03, manySteps: 6, bigInputTokens: 20000, lowCachePct: 40, escalationPct: 15, backgroundPct: 40, reasoningPct: 40, fullSetPct: 30, expensiveModelIn: 2, toolsMorePerTurn: 0.3 },
+  view: { days: 7, top: 10, sections: { daily: true, roles: true, models: true, funcs: true, top: true, findings: true } },
+  repeatFlag: false, sendText: false, comment: { dailyLimit: 10, maxChars: 1500 },
+};
+const AICOST_WEEKDAYS = ['понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота', 'воскресенье'];
+const AICOST_PERIODS = [1, 3, 7, 14, 30, 60, 120];
+const AICOST_SECTIONS = [['findings', 'Выводы'], ['daily', 'По дням'], ['roles', 'По ролям'], ['models', 'По моделям'], ['funcs', 'По функциям'], ['top', 'Дорогие запросы']];
+const AICOST_THRESHOLDS = [
+  ['expensiveTurnUsd', 'Дорогой ход, $ и выше', '0.01'], ['manySteps', 'Много шагов, от', '1'], ['bigInputTokens', 'Большой вход, токенов', '1000'],
+  ['lowCachePct', 'Мало кэша, % ниже', '1'], ['escalationPct', 'Много эскалаций, % ходов', '1'], ['backgroundPct', 'Фон дорогой, % расхода', '1'],
+  ['reasoningPct', 'Много рассуждений, % выхода', '1'], ['fullSetPct', 'Полный набор инструментов, % ходов', '1'],
+  ['expensiveModelIn', 'Дорогая модель, $ за 1M входа', '0.1'], ['toolsMorePerTurn', 'Докруток tools_more на ход', '0.1'],
+];
+
+function aicostMerge(server, local) {
+  const l = local || {};
+  const out = {};
+  for (const k of Object.keys(server)) {
+    const s = server[k];
+    if (s && typeof s === 'object' && !Array.isArray(s)) {
+      out[k] = { ...s, ...(l[k] && typeof l[k] === 'object' ? l[k] : {}) };
+      if (s.sections) out[k].sections = { ...s.sections, ...((l[k] || {}).sections || {}) };
+    } else out[k] = l[k] !== undefined ? l[k] : s;
+  }
+  return out;
+}
+const aicostTok = (n) => (n >= 10000 ? `${Math.round(n / 1000)}k` : aiFmtNum(n));
+const aicostUsd = (v, known = true) => (known === false ? 'цена не определена' : aiFmtUsd(v));
+
+function AiCostDelta({ cur, prev }) {
+  if (!prev) return <span className="text-[var(--text-subtle)]">прошлый период: нет данных</span>;
+  const pct = Math.round(((cur - prev) / prev) * 100);
+  return <span className={pct > 0 ? 'text-amber-700' : 'text-emerald-700'}>{pct > 0 ? '+' : ''}{pct}% к прошлому периоду ({aiFmtUsd(prev)})</span>;
+}
+
+function AiCostBars({ rows, labelOf, total, testid }) {
+  if (!rows || !rows.length) return <p className="text-xs text-[var(--text-muted)]">Нет данных.</p>;
+  const max = Math.max(...rows.map(r => r.usd), 0.0001);
+  return (
+    <div className="space-y-2" data-testid={testid}>
+      {rows.slice(0, 12).map(r => (
+        <div key={r.key}>
+          <div className="flex items-baseline gap-2 text-sm">
+            <span className="flex-1 min-w-0 truncate">{labelOf(r.key)}</span>
+            <span className="font-medium tabular-nums">{r.unpriced && r.unpriced === r.calls ? 'цена не определена' : aiFmtUsd(r.usd)}</span>
+          </div>
+          <div className="h-1.5 rounded-full bg-[var(--border)] mt-1 overflow-hidden"><div className="h-full bg-[var(--text)]" style={{ width: `${Math.max(2, Math.round(100 * r.usd / max))}%` }} /></div>
+          <div className="text-[11px] text-[var(--text-subtle)] mt-0.5">{aiFmtNum(r.calls)} выз. · вход {aicostTok(r.in)}, кэш {r.cachePct}%, выход {aicostTok(r.out)}{r.reasoning ? `, рассуждения ${aicostTok(r.reasoning)}` : ''}{r.unpriced && r.unpriced !== r.calls ? ` · без цены: ${r.unpriced}` : ''}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function AiCostFinding({ f }) {
+  const warn = f.level === 'warn';
+  return (
+    <div className={`rounded-xl border px-3 py-2.5 ${warn ? 'border-amber-300 bg-amber-50' : 'border-sky-200 bg-sky-50'}`} data-testid="aicost-finding">
+      <div className="text-sm font-medium">{f.title}</div>
+      <p className="text-xs text-[var(--text-muted)] mt-0.5">{f.text}</p>
+      {f.fix && <p className="text-xs mt-1"><b>Что сделать:</b> {f.fix}</p>}
+    </div>
+  );
+}
+
+function AiCostComment({ body, estimate, label, hasKey, sendTextOn, onAsk, busy }) {
+  return (
+    <div className="space-y-2" data-testid="aicost-comment">
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" onClick={onAsk} disabled={busy || !hasKey}
+          className="px-3 py-1.5 rounded-xl bg-[var(--text)] text-white text-sm disabled:opacity-40" data-testid="aicost-ask">
+          {busy ? 'Думаю…' : label}
+        </button>
+        <span className="text-[11px] text-[var(--text-subtle)]">
+          {hasKey ? `≈ ${estimate != null ? aiFmtUsd(estimate) : 'цена не определена'} · ${sendTextOn ? 'вместе с началом сообщения' : 'только метрики'}` : 'нужен ключ ИИ для роли «Фоновая»'}
+        </span>
+      </div>
+      {body && body.error && <p className="text-xs text-red-700">{body.error}</p>}
+      {body && body.text && (
+        <div className="rounded-xl bg-[var(--bg)] border border-[var(--border)] px-3 py-2.5">
+          <p className="text-sm whitespace-pre-wrap">{body.text}</p>
+          <p className="text-[11px] text-[var(--text-subtle)] mt-1.5">{body.model} · стоимость комментария: {body.usdLabel}{body.cached ? ' · из кэша, бесплатно' : ''}{body.sentText ? ' · с началом сообщения' : ''}</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AiCostTurnCard({ card, info, labels, ask }) {
+  const [open, setOpen] = React.useState(false);
+  const [full, setFull] = React.useState(null);
+  const [cmt, setCmt] = React.useState(null);
+  const [busy, setBusy] = React.useState(false);
+  const toggle = async () => {
+    const next = !open;
+    setOpen(next);
+    if (next && !full) {
+      try { const j = await (await fetch('/api/aicost/turn?id=' + encodeURIComponent(card.id))).json(); setFull(j.ok ? j.card : { why: card.why, stepsList: [] }); }
+      catch (_) { setFull({ why: card.why, stepsList: [] }); }
+    }
+  };
+  const doAsk = async () => {
+    setBusy(true);
+    setCmt(await ask({ turnId: card.id }));
+    setBusy(false);
+  };
+  const c = full || card;
+  const why = c.why || [];
+  return (
+    <div className="rounded-xl border border-[var(--border)] bg-[var(--bg)]" data-testid="aicost-turn">
+      <button type="button" onClick={toggle} aria-expanded={open} className="w-full text-left px-3 py-2.5">
+        <div className="flex items-baseline gap-2">
+          <span className="flex-1 min-w-0 text-sm font-medium truncate">{card.funcLabel}{card.role ? ` · ${card.role}` : ''}</span>
+          <span className={`text-sm font-semibold tabular-nums ${card.expensive ? 'text-amber-700' : ''}`}>{card.usdKnown ? aiFmtUsd(card.usd) + (card.unpricedCalls ? ' + часть без цены' : '') : 'цена не определена'}</span>
+        </div>
+        <div className="text-[11px] text-[var(--text-subtle)] mt-0.5">
+          {card.when} · {card.model || '—'} · {card.steps || card.nCalls || 0} шаг. · вход {aicostTok(card.in)}, кэш {card.cachePct != null ? card.cachePct + '%' : '—'}, выход {aicostTok(card.out)}{card.reasoning ? `, рассуждения ${aicostTok(card.reasoning)}` : ''}
+          {card.toolsN != null ? ` · инструментов ${card.toolsN}` : ''}{card.esc ? ' · эскалация' : ''}
+        </div>
+      </button>
+      {open && (
+        <div className="px-3 pb-3 space-y-3 border-t border-[var(--border)] pt-3">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+            {[['Вход', aiFmtNum(c.in)], ['Из кэша', aiFmtNum(c.cached)], ['Выход', aiFmtNum(c.out)], ['Рассуждения', aiFmtNum(c.reasoning)],
+              ['Вызовов инструментов', c.toolCalls != null ? c.toolCalls : '—'], ['Группы', (c.groups || []).join(', ') || (c.grouped === false ? 'полный набор' : '—')],
+              ['Эскалация', c.esc ? ((info.escRu || {})[c.esc] || c.esc) : 'нет'], ['Ошибок инструментов', c.toolErrors || 0]].map(([k, v]) => (
+              <div key={k} className="rounded-lg bg-[var(--surface)] px-2 py-1.5"><div className="text-[var(--text-subtle)]">{k}</div><div className="font-medium break-words">{v}</div></div>
+            ))}
+          </div>
+          {c.stepsList && c.stepsList.length > 0 && (
+            <div data-testid="aicost-steps">
+              <div className="text-xs font-medium mb-1">Шаги</div>
+              <div className="space-y-1">
+                {c.stepsList.map((s, i) => (
+                  <div key={i} className="text-[11px] flex flex-wrap gap-x-2 rounded-lg bg-[var(--surface)] px-2 py-1">
+                    <b>#{s.step}</b><span>{s.time}</span><span>{s.model}{s.effort ? ` (${s.effort})` : ''}</span>
+                    <span>вход {aicostTok(s.in)} / кэш {aicostTok(s.cached)} / выход {aicostTok(s.out)}{s.reasoning ? ` / рассужд. ${aicostTok(s.reasoning)}` : ''}</span>
+                    <span className="ml-auto font-medium">{s.priced ? aiFmtUsd(s.usd) : 'цена не определена'}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          <div data-testid="aicost-why">
+            <div className="text-xs font-medium mb-1">Почему так</div>
+            {why.length ? <div className="space-y-1.5">{why.map((f, i) => <AiCostFinding key={i} f={f} />)}</div> : <p className="text-xs text-[var(--text-muted)]">Явных причин не найдено.</p>}
+          </div>
+          {!card.self && <AiCostComment body={cmt} estimate={info.comment.estimateUsd} label="Как исправить (ИИ) — этот ход" hasKey={info.comment.hasKey}
+            sendTextOn={info.config.sendText && info.turnLog} onAsk={doAsk} busy={busy} />}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AiCostNum({ label, value, onChange, step = '1', testid }) {
+  return (
+    <label className="block text-xs">
+      <span className="text-[var(--text-muted)]">{label}</span>
+      <input type="number" inputMode="decimal" step={step} value={value} data-testid={testid}
+        onChange={e => { const v = parseFloat(e.target.value); if (!Number.isNaN(v)) onChange(v); }}
+        className="mt-1 w-full bg-[var(--bg)] border border-[var(--border)] rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[var(--text)]" />
+    </label>
+  );
+}
+
+function AiCostSettings({ cfg, info, update, refresh }) {
+  const [rep, setRep] = React.useState(null);
+  const [busy, setBusy] = React.useState('');
+  const run = async (send) => {
+    setBusy(send ? 'send' : 'view');
+    try { setRep(await (await fetch('/api/aicost/report', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ send }) })).json()); }
+    catch (e) { setRep({ error: 'Сервер не ответил: ' + e.message }); }
+    setBusy('');
+    if (send) refresh();
+  };
+  const r = cfg.report;
+  const sel = "mt-1 w-full bg-[var(--bg)] border border-[var(--border)] rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[var(--text)]";
+  return (
+    <div className="space-y-5" data-testid="aicost-settings">
+      <div className="space-y-3">
+        <div className="text-sm font-medium">Недельный отчёт в бот</div>
+        <AiSwitchRow title="Присылать отчёт" desc="Короткая сводка расхода и выводов в Telegram по расписанию. Выключено по умолчанию." on={r.enabled}
+          onChange={v => update('report', { enabled: v })} testid="aicost-report-enabled" />
+        <div className="grid grid-cols-2 gap-3">
+          <label className="block text-xs"><span className="text-[var(--text-muted)]">День недели</span>
+            <select value={r.weekday} onChange={e => update('report', { weekday: Number(e.target.value) })} className={sel} data-testid="aicost-weekday">
+              {AICOST_WEEKDAYS.map((d, i) => <option key={i} value={i + 1}>{d}</option>)}
+            </select></label>
+          <label className="block text-xs"><span className="text-[var(--text-muted)]">Время (МСК)</span>
+            <MskTimeInput value={r.time} onChange={v => update('report', { time: v })} hint
+              className={sel} /></label>
+          <label className="block text-xs"><span className="text-[var(--text-muted)]">За сколько дней</span>
+            <select value={r.periodDays} onChange={e => update('report', { periodDays: Number(e.target.value) })} className={sel}>
+              {[...new Set([...AICOST_PERIODS, r.periodDays])].sort((a, b) => a - b).map(n => <option key={n} value={n}>{n} дн.</option>)}
+            </select></label>
+          <label className="block text-xs"><span className="text-[var(--text-muted)]">Формулировка</span>
+            <select value={r.mode} onChange={e => update('report', { mode: e.target.value })} className={sel} data-testid="aicost-mode">
+              <option value="template">Шаблон ($0)</option>
+              <option value="model">Пересказ моделью (платно)</option>
+            </select></label>
+        </div>
+        <AiSwitchRow title="Слать, даже если ничего не изменилось" desc="Иначе отчёт пропускается, пока расход и выводы не изменились заметно." on={r.sendIfNoChange}
+          onChange={v => update('report', { sendIfNoChange: v })} />
+        <AiCostNum label="Считать изменением, % расхода" value={r.changePct} onChange={v => update('report', { changePct: v })} />
+        <p className={`text-xs ${info.routing.recipients ? 'text-[var(--text-muted)]' : 'text-amber-800'}`} data-testid="aicost-routing">
+          {info.routing.recipients ? `Получателей: ${info.routing.recipients}. Кому слать — Настройки → Маршрутизация, категория «Расход ИИ».` : info.routing.hint}
+        </p>
+        {info.lastReport && <p className="text-xs text-[var(--text-muted)]">Последний отчёт: {info.lastReport.when || 'проверен'} · {info.lastReport.status}{info.lastReport.modelUsd ? ` · модель ${aiFmtUsd(info.lastReport.modelUsd)}` : ''}</p>}
+        <div className="flex flex-wrap gap-2">
+          <button type="button" onClick={() => run(false)} disabled={!!busy} className="px-3 py-1.5 rounded-xl border border-[var(--border)] text-sm disabled:opacity-40" data-testid="aicost-preview">Показать отчёт</button>
+          <button type="button" onClick={() => run(true)} disabled={!!busy} className="px-3 py-1.5 rounded-xl bg-[var(--text)] text-white text-sm disabled:opacity-40" data-testid="aicost-send-now">Отправить в бот сейчас</button>
+        </div>
+        {rep && (
+          <div className="rounded-xl bg-[var(--bg)] border border-[var(--border)] px-3 py-2 text-xs whitespace-pre-wrap" data-testid="aicost-report-result">
+            {rep.error || rep.message || ''}
+            {rep.text ? (rep.message ? '\n\n' : '') + rep.text.replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>') : ''}
+            {rep.status === 'sent' ? `\n\nОтправлено получателям: ${rep.sent}` : ''}
+          </div>
+        )}
+      </div>
+
+      <div className="space-y-3">
+        <div className="text-sm font-medium">Пороги «дорого» и «плохо»</div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {AICOST_THRESHOLDS.map(([k, label, step]) => (
+            <AiCostNum key={k} label={label} step={step} value={cfg.thresholds[k]} onChange={v => update('thresholds', { [k]: v })} testid={`aicost-th-${k}`} />
+          ))}
+        </div>
+      </div>
+
+      <div className="space-y-3">
+        <div className="text-sm font-medium">Что показывать</div>
+        <div className="grid grid-cols-2 gap-3">
+          <label className="block text-xs"><span className="text-[var(--text-muted)]">Период по умолчанию</span>
+            <select value={cfg.view.days} onChange={e => update('view', { days: Number(e.target.value) })} className={sel}>
+              {[...new Set([...AICOST_PERIODS, cfg.view.days])].sort((a, b) => a - b).map(n => <option key={n} value={n}>{n} дн.</option>)}
+            </select></label>
+          <AiCostNum label="Сколько дорогих запросов в топе" value={cfg.view.top} onChange={v => update('view', { top: v })} />
+        </div>
+        <div className="grid grid-cols-2 gap-x-3 gap-y-2">
+          {AICOST_SECTIONS.map(([k, label]) => (
+            <label key={k} className="flex items-center gap-2 text-sm"><input type="checkbox" checked={cfg.view.sections[k] !== false}
+              onChange={e => update('view', { sections: { ...cfg.view.sections, [k]: e.target.checked } })} />{label}</label>
+          ))}
+        </div>
+      </div>
+
+      <div className="space-y-3">
+        <div className="text-sm font-medium">Комментарий ИИ и приватность</div>
+        <AiSwitchRow title="Отмечать повтор вопроса" desc="Признак «пользователь переспросил» (проблема ответа). Хранится только да/нет, текст не сохраняется." on={cfg.repeatFlag}
+          onChange={v => update('repeatFlag', v)} testid="aicost-repeat" />
+        <AiSwitchRow title="Отправлять начало сообщения модели" desc={info.turnLog ? 'В комментарий «как исправить» по ходу уходят первые знаки сообщения пользователя. По умолчанию выключено.' : 'Работает только при включённом «журнале запросов» (turnLog) в блоке расхода ИИ — сейчас он выключен.'}
+          on={cfg.sendText} onChange={v => update('sendText', v)} testid="aicost-sendtext" />
+        <div className="grid grid-cols-2 gap-3">
+          <AiCostNum label="Комментариев ИИ в сутки" value={cfg.comment.dailyLimit} onChange={v => update('comment', { dailyLimit: v })} />
+          <AiCostNum label="Длина комментария, знаков" value={cfg.comment.maxChars} onChange={v => update('comment', { maxChars: v })} />
+        </div>
+        <p className="text-[11px] text-[var(--text-subtle)]">Модель комментария — роль «Фоновая» (Модели по ролям). Модели в настройках ассистент сам не меняет.</p>
+      </div>
+    </div>
+  );
+}
+
+function AiCostAnalysisBody({ data, setData }) {
+  const [info, setInfo] = React.useState(null);
+  const [err, setErr] = React.useState('');
+  const [days, setDays] = React.useState(null);
+  const [loading, setLoading] = React.useState(false);
+  const [periodCmt, setPeriodCmt] = React.useState(null);
+  const [periodBusy, setPeriodBusy] = React.useState(false);
+  const [tab, setTab] = React.useState('view');
+  const load = React.useCallback(async (d) => {
+    setLoading(true);
+    try {
+      const j = await (await fetch('/api/aicost/analysis' + (d ? `?days=${d}` : ''))).json();
+      if (j.ok === false) throw new Error(j.error || 'ошибка');
+      setInfo(j); setErr('');
+    } catch (e) { setErr('Не удалось загрузить анализ: ' + e.message); }
+    setLoading(false);
+  }, []);
+  React.useEffect(() => { load(days); }, [days]);
+  const cfg = aicostMerge(info ? info.config : AICOST_DEFAULTS, data.aiCostReview);
+  const update = (section, patch) => setData(d => {
+    const base = aicostMerge(info ? info.config : AICOST_DEFAULTS, d.aiCostReview);
+    const next = (patch && typeof patch === 'object' && !Array.isArray(patch) && section !== 'repeatFlag' && section !== 'sendText') ? { ...base[section], ...patch } : patch;
+    return { ...d, aiCostReview: { ...base, [section]: next, updatedAt: Date.now() } };
+  });
+  const ask = async (body) => {
+    try { return await (await fetch('/api/aicost/explain', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json(); }
+    catch (e) { return { error: 'Сервер не ответил: ' + e.message }; }
+  };
+  if (!info) return <p className="text-sm text-[var(--text-muted)]" data-testid="aicost-loading">{err || 'Загружаю…'}</p>;
+  const a = info.analysis;
+  const sec = cfg.view.sections;
+  const effDays = days || a.days;
+  const funcLabel = (k) => (info.labels || {})[k] || k;
+  const infoFull = { ...info, config: cfg, escRu: info.escRu };
+  const q = a.quality;
+  return (
+    <div className="space-y-4" data-testid="aicost-body">
+      {!info.skillOn && <p className="text-xs rounded-xl bg-amber-50 border border-amber-300 text-amber-900 px-3 py-2">Навык «Анализ расходов ИИ» выключен: ассистент не видит эти данные, отчёт не отправляется. Включается в «Навыки ассистента».</p>}
+      <div className="flex gap-2">
+        {[['view', 'Анализ'], ['settings', 'Настройки']].map(([k, label]) => (
+          <button key={k} type="button" onClick={() => setTab(k)} data-testid={`aicost-tab-${k}`}
+            className={`px-3 py-1.5 rounded-xl text-sm border ${tab === k ? 'bg-[var(--text)] text-white border-[var(--text)]' : 'border-[var(--border)]'}`}>{label}</button>
+        ))}
+      </div>
+      {tab === 'settings' && <AiCostSettings cfg={cfg} info={info} update={update} refresh={() => load(days)} />}
+      {tab === 'view' && (
+        <>
+          <div className="flex flex-wrap items-center gap-1.5" data-testid="aicost-periods">
+            {[...new Set([...AICOST_PERIODS, a.days])].sort((x, y) => x - y).map(n => (
+              <button key={n} type="button" onClick={() => setDays(n)}
+                className={`px-2.5 py-1 rounded-full text-xs border ${effDays === n ? 'bg-[var(--text)] text-white border-[var(--text)]' : 'border-[var(--border)]'}`}>{n} дн.</button>
+            ))}
+            <button type="button" onClick={() => load(days)} disabled={loading} className="ml-auto text-xs underline text-[var(--text-muted)]">{loading ? 'Обновляю…' : 'Обновить'}</button>
+          </div>
+          {err && <p className="text-xs text-red-700">{err}</p>}
+          <div className="rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-3" data-testid="aicost-total">
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              <span className="text-2xl font-semibold tabular-nums">{aiFmtUsd(a.total.usd)}</span>
+              <span className="text-xs"><AiCostDelta cur={a.total.usd} prev={a.prev.usd} /></span>
+            </div>
+            <div className="text-xs text-[var(--text-muted)] mt-1">{aiFmtNum(a.total.calls)} вызовов · вход {aicostTok(a.total.in)}, кэш {a.total.cachePct}%, выход {aicostTok(a.total.out)}{a.total.reasoning ? `, рассуждения ${aicostTok(a.total.reasoning)}` : ''}</div>
+            {a.total.unpricedCalls > 0 && <p className="text-xs text-amber-800 mt-1">Без цены (в сумму не входят): {a.total.unpricedCalls} вызовов, модели: {a.total.unpricedModels.join(', ')}. Цена не определена — не «бесплатно».</p>}
+            <div className="text-xs text-[var(--text-muted)] mt-1">Дорогих ходов (от {aiFmtUsd(cfg.thresholds.expensiveTurnUsd)}): {a.expensive.count}{a.expensive.count ? ` на ${aiFmtUsd(a.expensive.usd)}` : ''}</div>
+          </div>
+          {sec.findings !== false && a.findings.length > 0 && (
+            <div className="space-y-2" data-testid="aicost-findings"><div className="text-sm font-medium">Что заметно</div>{a.findings.map((f, i) => <AiCostFinding key={i} f={f} />)}</div>
+          )}
+          {a.byType.length > 0 && (
+            <div><div className="text-sm font-medium mb-2">Какие запросы дороже</div>
+              <div className="space-y-1">{a.byType.map(t => (
+                <div key={t.key} className="flex items-baseline gap-2 text-sm"><span className="flex-1 min-w-0 truncate">{t.key}</span>
+                  <span className="text-xs text-[var(--text-subtle)]">{t.turns} × {aiFmtUsd(t.avg)}</span><span className="font-medium tabular-nums">{aiFmtUsd(t.usd)}</span></div>))}</div></div>
+          )}
+          {sec.daily !== false && <div><div className="text-sm font-medium mb-2">По дням</div><AiCostBars rows={a.byDay} labelOf={k => k.split('-').reverse().slice(0, 2).join('.')} testid="aicost-daily" /></div>}
+          {sec.roles !== false && <div><div className="text-sm font-medium mb-2">По ролям</div><AiCostBars rows={a.byRole} labelOf={k => k} testid="aicost-roles" /></div>}
+          {sec.models !== false && <div><div className="text-sm font-medium mb-2">По моделям</div><AiCostBars rows={a.byModel} labelOf={k => k} testid="aicost-models" /></div>}
+          {sec.funcs !== false && <div><div className="text-sm font-medium mb-2">По функциям</div><AiCostBars rows={a.byFunc} labelOf={funcLabel} testid="aicost-funcs" /></div>}
+          {sec.top !== false && (
+            <div data-testid="aicost-top">
+              <div className="text-sm font-medium mb-2">Дорогие запросы</div>
+              {a.top.length === 0 ? <p className="text-xs text-[var(--text-muted)]">За период нет ходов с известной ценой.</p>
+                : <div className="space-y-2">{a.top.map(c => <AiCostTurnCard key={c.id} card={c} info={infoFull} labels={info.labels} ask={ask} />)}</div>}
+            </div>
+          )}
+          <div className="space-y-1" data-testid="aicost-quality">
+            <div className="text-sm font-medium">Признаки проблем</div>
+            <p className="text-xs text-[var(--text-muted)]">Ходов: {q.turns} · не завершено: {q.notFinished} · ошибок инструментов: {q.toolErrors} · эскалаций: {q.escalated} · повторов вопроса: {q.repeats} · шагов на ход: {q.avgSteps}</p>
+            {a.notMeasured.map((m, i) => <p key={i} className="text-[11px] text-[var(--text-subtle)]">· {m}</p>)}
+          </div>
+          <div className="pt-1 border-t border-[var(--border)]">
+            <AiCostComment body={periodCmt} estimate={info.comment.estimateUsd} label={`Как исправить (ИИ) — период ${effDays} дн.`} hasKey={info.comment.hasKey}
+              sendTextOn={false} busy={periodBusy} onAsk={async () => { setPeriodBusy(true); setPeriodCmt(await ask({ days: effDays })); setPeriodBusy(false); load(days); }} />
+            <p className="text-[11px] text-[var(--text-subtle)] mt-1">Сегодня комментариев: {info.comment.usedToday} из {info.comment.dailyLimit}. Ответ запоминается: повторный запрос по тем же данным бесплатный.</p>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function AiCostAnalysisBlock({ data, setData }) {
+  return (
+    <AssistantBlock id="aicost" title="Анализ использования нейросетей"
+      subtitle="Куда уходят кредиты API: по дням, ролям, моделям, дорогие запросы с объяснением, отчёт в бот">
+      <AiCostAnalysisBody data={data} setData={setData} />
+    </AssistantBlock>
+  );
+}
+
 function AiCostBlocks({ data, setData, settings, presets, assignments }) {
   const { cat, err } = useAiCatalog();
   const defaults = (cat && cat.defaults) || null;
@@ -9777,6 +10157,8 @@ function VoiceAssistantSettings({ data, setData }) {
       <VoiceReplyBlock data={data} setData={setData} />
 
       <AiCostBlocks data={data} setData={setData} settings={settings} presets={presets} assignments={assignments} />
+
+      <AiCostAnalysisBlock data={data} setData={setData} />
 
       <AssistantBlock id="skills" title="Навыки ассистента"
         subtitle="Что умеет Джарвис — каждый навык можно включить или выключить">
@@ -17331,6 +17713,21 @@ async function loadParkingTools(force) {
   } catch (e) { PARKING_AGENT_TOOLS = []; PARKING_AGENT_PROMPT = ''; }
 }
 
+let AICOST_AGENT_TOOLS = [];
+let AICOST_AGENT_PROMPT = '';
+let aicostToolsLoadedAt = 0;
+async function loadAiCostTools(force) {
+  if (!force && Date.now() - aicostToolsLoadedAt < 20000) return;
+  try {
+    const r = await fetch('/api/aicost/tools');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    AICOST_AGENT_TOOLS = j.tools || [];
+    AICOST_AGENT_PROMPT = j.prompt || '';
+    aicostToolsLoadedAt = Date.now();
+  } catch (e) { AICOST_AGENT_TOOLS = []; AICOST_AGENT_PROMPT = ''; }
+}
+
 let ROUTE_AGENT_TOOLS = [];
 let ROUTE_AGENT_PROMPT = '';
 let routeToolsLoadedAt = 0;
@@ -17417,7 +17814,7 @@ ${writeList}
 
 9. study_schedule(from?, to?) — расписание пар пользователя в университете (РЭУ, сайт rasp.rea.ru). Вопросы про пары, учёбу, универ, аудиторию, во сколько занятия — сначала этот инструмент. Пары автоматически дублируются в Apple Календарь «Учеба» — сам их туда не добавляй. «Подключи на пару сейчас» — study_join, не browse_start.
 
-${TG_AGENT_PROMPT}${MAX_AGENT_PROMPT}${MARKET_AGENT_PROMPT}${WATCH_AGENT_PROMPT}${MAIL_AGENT_PROMPT}${PLAN_AGENT_PROMPT}${ROUTE_AGENT_PROMPT}${MOODLE_AGENT_PROMPT}${BROWSE_AGENT_PROMPT}${STUDY_JOURNAL_PROMPT}${NOTES_AGENT_PROMPT}${PARKING_AGENT_PROMPT}ПОДТВЕРЖДЕНИЕ: удаление (delete_record, kanban_delete_task), любая запись в финансовые разделы (помечены выше «финансовое») и любая запись в Apple Календарь/Напоминания требуют явного согласия пользователя. Если в инструменте нет confirmed:true — вызов ничего не сделает и вернёт needs_confirmation. Когда это произошло: опиши пользователю простыми словами, что именно собираешься сделать, и спроси подтверждение как ФИНАЛЬНЫЙ текстовый ответ (не вызывай инструмент повторно в этом же ответе). Только когда пользователь подтвердит СЛЕДУЮЩИМ сообщением («да», «подтверждаю» и т.п.) — вызови тот же инструмент ещё раз с confirmed:true. Для события календаря в тексте подтверждения обязательно название календаря из message; если buttons:true — вопрос с кнопками уже в чате, не дублируй. needs_choice значит календарь не выбран: выбери лучший из calendars и повтори вызов, пользователю пока не пиши. needs_clarification — задай вопрос из message и остановись, событие не создано.
+${TG_AGENT_PROMPT}${MAX_AGENT_PROMPT}${MARKET_AGENT_PROMPT}${WATCH_AGENT_PROMPT}${MAIL_AGENT_PROMPT}${PLAN_AGENT_PROMPT}${ROUTE_AGENT_PROMPT}${MOODLE_AGENT_PROMPT}${BROWSE_AGENT_PROMPT}${STUDY_JOURNAL_PROMPT}${NOTES_AGENT_PROMPT}${PARKING_AGENT_PROMPT}${AICOST_AGENT_PROMPT}ПОДТВЕРЖДЕНИЕ: удаление (delete_record, kanban_delete_task), любая запись в финансовые разделы (помечены выше «финансовое») и любая запись в Apple Календарь/Напоминания требуют явного согласия пользователя. Если в инструменте нет confirmed:true — вызов ничего не сделает и вернёт needs_confirmation. Когда это произошло: опиши пользователю простыми словами, что именно собираешься сделать, и спроси подтверждение как ФИНАЛЬНЫЙ текстовый ответ (не вызывай инструмент повторно в этом же ответе). Только когда пользователь подтвердит СЛЕДУЮЩИМ сообщением («да», «подтверждаю» и т.п.) — вызови тот же инструмент ещё раз с confirmed:true. Для события календаря в тексте подтверждения обязательно название календаря из message; если buttons:true — вопрос с кнопками уже в чате, не дублируй. needs_choice значит календарь не выбран: выбери лучший из calendars и повтори вызов, пользователю пока не пиши. needs_clarification — задай вопрос из message и остановись, событие не создано.
 
 Правила:
 - Сначала вызови нужные инструменты, потом дай один короткий финальный ответ обычным текстом — без JSON и разметки.
@@ -17598,6 +17995,17 @@ async function executeVoiceTool(name, input, nav, data) {
       return noop(await res.json());
     } catch (e) {
       return noop({ error: 'Сервер не ответил по кабинету: ' + e.message });
+    }
+  }
+  if (name.startsWith('ai_cost_')) {
+    try {
+      const res = await fetch('/api/aicost/tool', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, input }),
+      });
+      return noop(await res.json());
+    } catch (e) {
+      return noop({ error: 'Сервер не ответил по расходу ИИ: ' + e.message });
     }
   }
   if (name.startsWith('parking_permit_')) {
@@ -17805,12 +18213,12 @@ function resolveAiRoleClient(settings, role) {
   }
   return { provider, model, effort: fitAiEffortClient(model, own.effort || ''), managed: true, apiKey };
 }
-function reportAiUsage({ model, role, func, effort, usage, step, managed }) {
+function reportAiUsage({ model, role, func, effort, usage, step, managed, turnId }) {
   if (!usage) return;
   try {
     fetch('/api/ai/usage', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, role, func, effort: effort || '', usage, step, managed: !!managed }),
+      body: JSON.stringify({ model, role, func, effort: effort || '', usage, step, managed: !!managed, turn_id: turnId || '' }),
     }).catch(() => {});
   } catch (_) { /* журнал расхода не должен мешать ответу */ }
 }
@@ -17844,6 +18252,7 @@ async function runVoiceAgentClaude(convo, apiKey, model, data, nav, maxSteps) {
   await loadStudyJournalTools();
   await loadNotesTools();
   await loadParkingTools();
+  await loadAiCostTools();
   const system = buildVoiceAgentSystemPrompt(data, lastVoiceUserText(convo));
   let pendingConfirmation = false;
   for (let step = 0; step < maxSteps; step++) {
@@ -17855,7 +18264,7 @@ async function runVoiceAgentClaude(convo, apiKey, model, data, nav, maxSteps) {
         'anthropic-version': '2023-06-01',
         'anthropic-dangerous-direct-browser-access': 'true',
       },
-      body: JSON.stringify({ model, max_tokens: 800, system, messages: convo, tools: [...VOICE_AGENT_TOOLS, ...TG_AGENT_TOOLS, ...MAX_AGENT_TOOLS, ...MARKET_AGENT_TOOLS, ...WATCH_AGENT_TOOLS, ...MAIL_AGENT_TOOLS, ...PLAN_AGENT_TOOLS, ...ROUTE_AGENT_TOOLS, ...MOODLE_AGENT_TOOLS, ...BROWSE_AGENT_TOOLS, ...STUDY_JOURNAL_TOOLS, ...NOTES_AGENT_TOOLS, ...PARKING_AGENT_TOOLS] }),
+      body: JSON.stringify({ model, max_tokens: 800, system, messages: convo, tools: [...VOICE_AGENT_TOOLS, ...TG_AGENT_TOOLS, ...MAX_AGENT_TOOLS, ...MARKET_AGENT_TOOLS, ...WATCH_AGENT_TOOLS, ...MAIL_AGENT_TOOLS, ...PLAN_AGENT_TOOLS, ...ROUTE_AGENT_TOOLS, ...MOODLE_AGENT_TOOLS, ...BROWSE_AGENT_TOOLS, ...STUDY_JOURNAL_TOOLS, ...NOTES_AGENT_TOOLS, ...PARKING_AGENT_TOOLS, ...AICOST_AGENT_TOOLS] }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
@@ -17993,17 +18402,19 @@ async function runVoiceAgentOpenAI(convo, apiKey, model, data, nav, maxSteps, ef
   await loadStudyJournalTools();
   await loadNotesTools();
   await loadParkingTools();
+  await loadAiCostTools();
   const system = buildVoiceAgentSystemPrompt(data, lastVoiceUserText(convo));
-  const tools = [...VOICE_AGENT_TOOLS, ...TG_AGENT_TOOLS, ...MAX_AGENT_TOOLS, ...MARKET_AGENT_TOOLS, ...WATCH_AGENT_TOOLS, ...MAIL_AGENT_TOOLS, ...PLAN_AGENT_TOOLS, ...ROUTE_AGENT_TOOLS, ...MOODLE_AGENT_TOOLS, ...BROWSE_AGENT_TOOLS, ...STUDY_JOURNAL_TOOLS, ...NOTES_AGENT_TOOLS, ...PARKING_AGENT_TOOLS].map(t => ({
+  const tools = [...VOICE_AGENT_TOOLS, ...TG_AGENT_TOOLS, ...MAX_AGENT_TOOLS, ...MARKET_AGENT_TOOLS, ...WATCH_AGENT_TOOLS, ...MAIL_AGENT_TOOLS, ...PLAN_AGENT_TOOLS, ...ROUTE_AGENT_TOOLS, ...MOODLE_AGENT_TOOLS, ...BROWSE_AGENT_TOOLS, ...STUDY_JOURNAL_TOOLS, ...NOTES_AGENT_TOOLS, ...PARKING_AGENT_TOOLS, ...AICOST_AGENT_TOOLS].map(t => ({
     type: 'function',
     function: { name: t.name, description: t.description, parameters: t.input_schema },
   }));
   const oaiMessages = [{ role: 'system', content: system }, ...convo];
+  const turnId = 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   let pendingConfirmation = false;
 
   for (let step = 0; step < maxSteps; step++) {
     const turn = await openaiVoiceStep(apiKey, model, effort, oaiMessages, tools);
-    reportAiUsage({ model, role: 'main', func: 'voice', effort: turn.effort, usage: turn.usage, step, managed });
+    reportAiUsage({ model, role: 'main', func: 'voice', effort: turn.effort, usage: turn.usage, step, managed, turnId });
     const message = { content: turn.content };
     const toolCalls = turn.toolCalls;
 
@@ -18030,7 +18441,7 @@ async function runVoiceAgentOpenAI(convo, apiKey, model, data, nav, maxSteps, ef
     if (background) {
       oaiMessages.push({ role: 'user', content: 'Задание по сайту уже в фоне. Ответь одной фразой, что смотришь сайт в фоне и можно говорить о другом. Инструменты не вызывай.' });
       const closed = await openaiVoiceStep(apiKey, model, effort, oaiMessages, []);
-      reportAiUsage({ model, role: 'main', func: 'voice', effort: closed.effort, usage: closed.usage, step, managed });
+      reportAiUsage({ model, role: 'main', func: 'voice', effort: closed.effort, usage: closed.usage, step, managed, turnId });
       return { text: closed.content || 'Смотрю сайт в фоне. Можно говорить о другом.', pendingConfirmation };
     }
     if (toolImages.length) oaiMessages.push({ role: 'user', content: [

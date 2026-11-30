@@ -16,6 +16,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -266,12 +267,13 @@ def format_usd(usd) -> str:
 # Сумма известных цен одного запроса пользователя (все вызовы модели этого хода, включая инструменты,
 # продолжения и название диалога). Копится в памяти из тех же usd, что пишутся в журнал.
 class _TurnCost:
-    __slots__ = ("usd", "priced", "lock")
+    __slots__ = ("usd", "priced", "lock", "id")
 
     def __init__(self):
         self.usd = 0.0
         self.priced = False
         self.lock = threading.Lock()
+        self.id = uuid.uuid4().hex[:12]
 
     def add(self, usd):
         if usd is None:
@@ -287,6 +289,12 @@ _turn_cost = contextvars.ContextVar("jarvis_ai_turn_cost", default=None)
 def open_turn():
     """Начать копиться стоимость хода. Вернуть токен для close_turn. Потоку названия диалога нужен copy_context."""
     return _turn_cost.set(_TurnCost())
+
+
+def current_turn_id() -> str:
+    """Идентификатор открытого хода: им связаны вызовы модели (call) и итог хода (turn) в журнале. Пусто — ход не открыт."""
+    bucket = _turn_cost.get()
+    return bucket.id if bucket is not None else ""
 
 
 def close_turn(token):
@@ -386,14 +394,25 @@ def usage_from_claude(u: dict) -> dict:
 
 
 def record_call(*, provider: str, model: str, role: str = "", func: str = "", effort: str = "", usage: dict = None,
-                step: int = 0, source: str = "server", **extra):
-    """Одна запись на каждый запрос к модели. usage — результат usage_from_openai / usage_from_claude."""
+                step: int = 0, source: str = "server", turn_id: str = "", **extra):
+    """Одна запись на каждый запрос к модели. usage — результат usage_from_openai / usage_from_claude.
+    turn — id хода (общий с записью turn); priced=False — цена по каталогу не определена (Claude, неизвестная модель):
+    usd тогда 0, но это «неизвестно», а не «бесплатно». Тексты и содержимое запросов сюда не попадают."""
     u = usage or {}
     row = {"kind": "call", "ts": round(_now(), 3), "provider": provider, "model": model, "role": role, "func": func,
            "effort": effort or "", "step": step, "in": u.get("in", 0), "cached": u.get("cached", 0), "out": u.get("out", 0),
            "reasoning": u.get("reasoning", 0), "src": source}
     priced = priced_usd(provider, model, u)
     row["usd"] = priced if priced is not None else 0.0
+    row["priced"] = priced is not None
+    tid = str(turn_id or current_turn_id() or "")[:40]
+    if tid:
+        row["turn"] = tid
+    try:
+        if u.get("write"):
+            row["write"] = int(u["write"])
+    except (TypeError, ValueError):
+        pass
     row.update(extra)
     _append(usage_path(), row, USAGE_KEEP_DAYS)
     _note_turn(priced)
@@ -402,12 +421,23 @@ def record_call(*, provider: str, model: str, role: str = "", func: str = "", ef
 
 def record_turn(*, func: str, role: str, model: str, steps: int = 0, ok: bool = True, tool_errors: int = 0, tools: list = None,
                 escalated: str = "", groups: list = None, tools_more: int = 0, confirm: bool = False, chat=None, text: str = "",
-                log_text: bool = True, usd=None):
-    """Итог хода: нужен для метрик качества и дневного лимита эскалаций. usd — сумма известных цен вызовов хода."""
+                log_text: bool = True, usd=None, turn_id: str = "", grouped=None, repeat: bool = False, selfreview: bool = False):
+    """Итог хода: нужен для метрик качества и дневного лимита эскалаций. usd — сумма известных цен вызовов хода.
+    turn — id хода (связь с call); grp — шёл ли ход с группами инструментов (False — с полным набором);
+    tool_calls — сколько раз вызваны инструменты; repeat — пользователь повторил вопрос (только флаг, без текста)."""
     now = _now()
     row = {"kind": "turn", "ts": round(now, 3), "func": func, "role": role, "model": model, "steps": steps, "ok": bool(ok),
            "tool_errors": tool_errors, "esc": escalated or "", "groups": sorted(groups) if groups else [],
-           "tools_more": tools_more, "confirm": bool(confirm)}
+           "tools_more": tools_more, "confirm": bool(confirm), "tool_calls": len(tools or [])}
+    tid = str(turn_id or current_turn_id() or "")[:40]
+    if tid:
+        row["turn"] = tid
+    if grouped is not None:
+        row["grp"] = bool(grouped)
+    if repeat:
+        row["repeat"] = True
+    if selfreview:
+        row["self"] = True
     try:
         v = round(float(usd), 6) if usd else 0.0
     except (TypeError, ValueError):
@@ -433,6 +463,13 @@ def _msk_day(ts: float) -> str:
 def escalations_today() -> int:
     day = _msk_day(_now())
     return sum(1 for r in _read(usage_path()) if r.get("kind") == "turn" and r.get("esc") and _msk_day(r.get("ts", 0)) == day)
+
+
+def is_unpriced(row: dict) -> bool:
+    """Вызов без цены по каталогу (Claude, неизвестная модель). У старых записей поля priced нет — определяем по модели."""
+    if "priced" in row:
+        return not row["priced"]
+    return (row.get("provider") or "") != "openai" or model_info(row.get("model") or "") is None
 
 
 def summary(days: int = 7, by: str = "day") -> dict:
@@ -475,6 +512,8 @@ def summary(days: int = 7, by: str = "day") -> dict:
         "days": days, "by": by, "lines": lines,
         "total": {"calls": len(calls), "in": tin, "cached": tcached, "out": sum(r.get("out", 0) for r in calls),
                   "usd": round(sum(r.get("usd", 0.0) for r in calls), 4), "cachePct": round(100 * tcached / tin) if tin else 0,
-                  "avgInPerCall": round(tin / len(calls)) if calls else 0},
+                  "avgInPerCall": round(tin / len(calls)) if calls else 0,
+                  "unpricedCalls": sum(1 for r in calls if is_unpriced(r)),
+                  "unpricedModels": sorted({str(r.get("model") or "—") for r in calls if is_unpriced(r)})},
         "quality": quality,
     }
