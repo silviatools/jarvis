@@ -168,6 +168,11 @@ except Exception as _e:
     cost_review = None
     print(f"NOTE: cost_review disabled: {_e}", flush=True)
 try:
+    import ai_diag
+except Exception as _e:
+    ai_diag = None
+    print(f"NOTE: ai_diag disabled: {_e}", flush=True)
+try:
     import health_skill
 except Exception as _e:
     health_skill = None
@@ -1236,7 +1241,7 @@ def build_backup_zip() -> bytes:
 
         data_names = {"jarvis_app_data.json", "jarvis_subscribers.json", "jarvis_notify_config.json", "jarvis_tg_bot_state.json", "jarvis_study_present_state.json", "jarvis_decks.json",
                       "jarvis_study_chats_state.json", "jarvis_anchors.json", "jarvis_market.json", "jarvis_market_pc.json", "jarvis_moodle_reports.json", "jarvis_browse.json", "jarvis_wb_pickup.json", "jarvis_ozon_pickup.json", "jarvis_tg_history.sqlite3",
-                      "jarvis_webpush.json", "jarvis_tg_watch.json", "jarvis_mail.json", "jarvis_plan_tasks.json", "jarvis_ai_usage.jsonl", "jarvis_routes.json", "jarvis_health_drafts.json",
+                      "jarvis_webpush.json", "jarvis_tg_watch.json", "jarvis_mail.json", "jarvis_plan_tasks.json", "jarvis_ai_usage.jsonl", "jarvis_ai_diag.jsonl", "jarvis_routes.json", "jarvis_health_drafts.json",
                       "jarvis_newspaper_cache.json", "jarvis_newspaper_state.json", "jarvis_newspaper_latest.html",
                       "jarvis_newspaper_latest.pdf", "jarvis_newspaper_latest.png", "jarvis_card_ledger.json", "jarvis_study_journals.json", "jarvis_cars.json", "jarvis_notes.json", "jarvis_ai_review.json"}
 
@@ -7263,7 +7268,7 @@ _LIMIT_ERRORS = re.compile(r"reasoning|prompt_cache|unrecognized|unsupported|unk
 _TOOLS_EFFORT_ERROR = re.compile(r"function tools|/v1/responses", re.I)
 
 
-def _openai_extras(model: str, effort: str, cache_key: str = "") -> dict:
+def _openai_extras(model: str, effort: str, cache_key: str = "", retention: str = "") -> dict:
     """Необязательные параметры запроса: уровень рассуждений (только там, где модель его принимает) и ключ кэша."""
     extra = {}
     eff = ai_usage.fit_effort(model, effort) if ai_usage else ""
@@ -7271,6 +7276,8 @@ def _openai_extras(model: str, effort: str, cache_key: str = "") -> dict:
         extra["reasoning_effort"] = eff
     if cache_key:
         extra["prompt_cache_key"] = cache_key
+        if retention:
+            extra["prompt_cache_retention"] = retention
     return extra
 
 
@@ -7278,14 +7285,14 @@ def _openai_post(api_key: str, body: dict, timeout: int = 60):
     """POST в Chat Completions. Если API не принял reasoning_effort / prompt_cache_key — один повтор без них."""
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
     r = requests.post(OPENAI_CHAT_URL, headers=headers, json=body, timeout=timeout)
-    if not r.ok and r.status_code == 400 and ("reasoning_effort" in body or "prompt_cache_key" in body):
+    if not r.ok and r.status_code == 400 and ("reasoning_effort" in body or "prompt_cache_key" in body or "prompt_cache_retention" in body):
         try:
             msg = (r.json().get("error") or {}).get("message") or ""
         except Exception:
             msg = ""
         if _LIMIT_ERRORS.search(msg) and not _TOOLS_EFFORT_ERROR.search(msg):
             print(f"  openai: параметры рассуждений/кэша не приняты ({msg[:120]}) — повтор без них", flush=True)
-            body = {k: v for k, v in body.items() if k not in ("reasoning_effort", "prompt_cache_key")}
+            body = {k: v for k, v in body.items() if k not in ("reasoning_effort", "prompt_cache_key", "prompt_cache_retention")}
             r = requests.post(OPENAI_CHAT_URL, headers=headers, json=body, timeout=timeout)
     return r
 
@@ -7321,7 +7328,7 @@ def _responses_input(messages: list) -> list:
 
 
 def _responses_call(api_key: str, model: str, messages: list, tools: list, effort: str, cache_key: str = "",
-                    max_tokens: int = 8192, timeout: int = 120) -> dict:
+                    max_tokens: int = 8192, timeout: int = 120, retention: str = "") -> dict:
     """Один запрос через Responses API (там инструменты работают вместе с рассуждениями).
     Возвращает то же, что цикл ждёт от Chat Completions: {content, tool_calls, truncated, usage (в форме chat), effort}."""
     body = {"model": model, "input": _responses_input(messages), "max_output_tokens": max_tokens, "store": False}
@@ -7331,6 +7338,8 @@ def _responses_call(api_key: str, model: str, messages: list, tools: list, effor
         body["reasoning"] = {"effort": effort}
     if cache_key:
         body["prompt_cache_key"] = cache_key
+        if retention:
+            body["prompt_cache_retention"] = retention
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
     try:
         r = requests.post(OPENAI_RESPONSES_URL, headers=headers, json=body, timeout=timeout)
@@ -7341,6 +7350,7 @@ def _responses_call(api_key: str, model: str, messages: list, tools: list, effor
                 msg = ""
             if "prompt_cache" in msg:
                 body.pop("prompt_cache_key")
+                body.pop("prompt_cache_retention", None)
                 r = requests.post(OPENAI_RESPONSES_URL, headers=headers, json=body, timeout=timeout)
     except Exception as e:
         raise _AssistantError(f"Ошибка связи с ИИ: {e}")
@@ -7366,16 +7376,16 @@ def _responses_call(api_key: str, model: str, messages: list, tools: list, effor
     return {"content": text, "tool_calls": calls, "truncated": truncated, "usage": usage, "effort": effort}
 
 
-def _openai_step(api_key: str, model: str, effort: str, messages: list, tools: list, cache_key: str = "") -> dict:
+def _openai_step(api_key: str, model: str, effort: str, messages: list, tools: list, cache_key: str = "", retention: str = "") -> dict:
     """Шаг цикла ассистента у OpenAI. С рассуждениями — через Responses API (Chat Completions не принимает инструменты вместе с
     reasoning_effort); без них — обычный Chat Completions, а при отказе по этой причине — тоже Responses."""
     eff = ai_usage.fit_effort(model, effort) if ai_usage else ""
     if eff and eff != "none":
-        return _responses_call(api_key, model, messages, tools, eff, cache_key)
+        return _responses_call(api_key, model, messages, tools, eff, cache_key, retention=retention)
     body = {"model": model, "max_completion_tokens": 8192, "messages": messages}
     if tools:
         body["tools"] = tools
-    body.update(_openai_extras(model, effort, cache_key))
+    body.update(_openai_extras(model, effort, cache_key, retention))
     try:
         r = _openai_post(api_key, body)
     except Exception as e:
@@ -7386,7 +7396,7 @@ def _openai_step(api_key: str, model: str, effort: str, messages: list, tools: l
         except Exception:
             err = None
         if r.status_code == 400 and err and _TOOLS_EFFORT_ERROR.search(err):
-            return _responses_call(api_key, model, messages, tools, eff, cache_key)
+            return _responses_call(api_key, model, messages, tools, eff, cache_key, retention=retention)
         raise _AssistantError(f"Ошибка ИИ: {err or r.status_code}")
     resp = r.json()
     choice = (resp.get("choices") or [{}])[0]
@@ -7406,6 +7416,88 @@ def _log_call(provider: str, model: str, role: str, func: str, effort: str, usag
         print(f"  ai usage: {e}", flush=True)
 
 
+_LOOP_FALLBACK = {"maxSteps": 8, "sameCallRetries": 0, "errorStop": 4, "resultMaxChars": 30000,
+                  "dedupeReads": True, "validateArgs": True, "finalAnswerOnLimit": True}
+# Чтения, повтор которых с теми же аргументами и без записей между ними ничего не даёт: модель уже получила эти данные выше.
+_READ_TOOLS = {"get_data", "get_weather", "calendar_list", "calendar_list_events", "reminders_list", "study_schedule"}
+_NEUTRAL_TOOLS = {"tools_more", "navigate"}
+# Результаты чтения файлов и вложений не обрезаем: пользователь просит разобрать документ целиком.
+_NO_TRUNC_TOOL = re.compile(r"attachment|_read$|read_file|get_file|received_file|file_read")
+_STOP_NUDGE = ("Несколько вызовов инструментов подряд закончились ошибкой — дальше инструменты отключены. Ответь пользователю "
+               "по-русски одним сообщением: что получилось, что нет и почему (по текстам ошибок и подсказкам выше), и что можно сделать дальше. "
+               "Не выдумывай результат, которого нет.")
+_LIMIT_NUDGE = ("Лимит шагов на этот запрос исчерпан — инструменты отключены. Ответь пользователю по-русски одним сообщением: "
+                "что уже сделано и найдено, что осталось и как лучше продолжить. Не выдумывай результат, которого нет.")
+
+
+def _msg_chars(m: dict) -> int:
+    """Размер сообщения истории в знаках (картинки не считаются): только число для диагностики."""
+    c = m.get("content")
+    if isinstance(c, str):
+        n = len(c)
+    elif isinstance(c, list):
+        n = 0
+        for b in c:
+            if isinstance(b, dict) and b.get("type") in ("image", "image_url", "input_image"):
+                continue
+            try:
+                n += len(json.dumps(b, ensure_ascii=False, default=str))
+            except Exception:
+                pass
+    else:
+        n = 0
+    for tc in m.get("tool_calls") or []:
+        n += len(str((tc.get("function") or {}).get("arguments") or ""))
+    return n
+
+
+def _error_hint(name: str, inp: dict, output: dict, app: dict, tool_names: set, groups_on: bool) -> str:
+    """Подсказка для модели к типовой ошибке инструмента: что допустимо, где взять правильное значение. Только справочные имена, не данные."""
+    err = str(output.get("error") or "")
+    if err == "unknown_domain":
+        return "domain — одно из: " + ", ".join(ASSISTANT_DATA_DOMAINS.keys()) + ". Выбери подходящий раздел и вызови get_data ещё раз."
+    if err == "unknown_target":
+        return "target — одно из: " + ", ".join(ASSISTANT_NAV_TARGETS.keys()) + "."
+    if err == "unknown_collection":
+        return "collection — одно из: " + ", ".join(WRITE_REGISTRY.keys()) + ". Для канбана — kanban_*, для планов готовки — cooking_plan_*."
+    if err == "unknown_column":
+        cols = [f"{c.get('id')} — {c.get('title')}" for c in _kanban_columns(app)]
+        return "columnId — id колонки из списка: " + "; ".join(cols)
+    if err in ("not_found", "task_not_found", "plan_not_found", "ingredient_not_found", "subtask_not_found"):
+        return ("Записи с таким id нет. Не выдумывай id: сначала get_data по нужному разделу (для задач — house_tasks), "
+                "найди запись и возьми её id из ответа, потом повтори вызов.")
+    if err == "date_required":
+        return f"Передай date в формате YYYY-MM-DD (сегодня {today_msk().isoformat()})."
+    if err == "unknown_tool":
+        if groups_on and name not in tool_names:
+            return "Этого инструмента нет в текущем наборе. Вызови tools_more(groups=[…]) с нужной группой и повтори."
+        return "Такого инструмента нет. Используй только инструменты из списка этого запроса."
+    if err.startswith("внутренняя ошибка"):
+        return "Проверь аргументы по схеме инструмента (обязательные поля, типы). Тот же вызов повторять не нужно."
+    return ""
+
+
+def _check_args(inp: dict, schema: dict) -> dict:
+    """Проверка аргументов по схеме инструмента: обязательные поля и допустимые значения enum. Пусто — всё в порядке."""
+    if not isinstance(schema, dict):
+        return {}
+    props = schema.get("properties") or {}
+    missing = [k for k in schema.get("required") or [] if k in props and inp.get(k) is None]
+    invalid = {}
+    for k, v in inp.items():
+        spec = props.get(k)
+        if isinstance(spec, dict) and isinstance(spec.get("enum"), list) and isinstance(v, str) and v not in spec["enum"]:
+            invalid[k] = spec["enum"][:40]
+    if not (missing or invalid):
+        return {}
+    out = {}
+    if missing:
+        out["missing"] = missing
+    if invalid:
+        out["invalid"] = invalid
+    return out
+
+
 class _TurnState:
     """Общее состояние хода ассистента для обоих циклов (Claude и OpenAI): набор инструментов (группы по смыслу запроса,
     tools_more), системный промпт, эскалация на «сложную» модель, счётчики для журнала. Без groups/esc/turn ведёт себя как раньше."""
@@ -7417,19 +7509,42 @@ class _TurnState:
         self.provider, self.model, self.effort = provider, model, effort or ""
         self.extra_system, self.compact, self.cache = extra_system or "", compact, cache
         self.role, self.func = role, func
-        self.rounds = (max_steps or _ASSISTANT_MAX_STEPS) + 4
+        try:
+            self.loop = ai_usage.normalize((app or {}).get("settings") or {})["loop"] if ai_usage else dict(_LOOP_FALLBACK)
+        except Exception:
+            self.loop = dict(_LOOP_FALLBACK)
+        try:
+            self.retention = ai_usage.normalize((app or {}).get("settings") or {}).get("cacheRetention", "") if ai_usage else ""
+        except Exception:
+            self.retention = ""
+        self.rounds = (max_steps or self.loop["maxSteps"]) + 4
         self.budget = self.rounds
         self.step = 0
         self.escalated = False
         self.err_streak = 0
         self.seen = {}
+        self.calls = set()
+        self.failed = {}
+        self.fail_class = {}
+        self.done_reads = {}
+        self.writes = 0
+        self.res_chars = 0
+        self.closing = False
+        self.stop = ""
+        self.nudge = ""
         self.out = out if out is not None else {}
         self.out.update(steps=0, tool_errors=0, tools=[], tools_more=0, esc=self.out.get("esc", ""), model=model, role=role, func=func,
                         ok=False, confirm=False, groups=sorted(self.groups) if self.groups else [],
-                        grp=self.groups is not None)
+                        grp=self.groups is not None, stop="", blocked=0, dups=0, trunc=0, hist_msgs=0, cache=bool(cache))
         self._tools = None
         self._sys = None
+        self._pfx = {}
         self.release = False
+        if ai_diag:
+            try:
+                ai_diag.set_config(((app or {}).get(cost_review.CONFIG_KEY) or {}).get("diag") if cost_review else None)
+            except Exception:
+                pass
 
     # инструменты
     def tools(self) -> list:
@@ -7459,6 +7574,7 @@ class _TurnState:
     def _reset(self):
         self._tools = None
         self._sys = None
+        self._pfx = {}
         self.out["groups"] = sorted(self.groups) if self.groups else []
 
     def expand(self, inp: dict) -> dict:
@@ -7534,20 +7650,77 @@ class _TurnState:
         if self.budget <= 0 and self.escalate("steps"):
             self.budget = self.rounds
         if self.budget <= 0:
+            if self.loop["finalAnswerOnLimit"] and not self.closing:
+                # Один закрывающий шаг без инструментов: пользователь получает отчёт о сделанном, а не «не уложился»
+                self.closing = True
+                self.release = True
+                self.stop = self.stop or "step_limit"
+                self.nudge = self.nudge or _LIMIT_NUDGE
+                self.step += 1
+                self.out["steps"] = self.step
+                return True
+            self.stop = self.stop or "step_limit"
             return False
         self.budget -= 1
         self.step += 1
         self.out["steps"] = self.step
         return True
 
+    def take_nudge(self) -> str:
+        text, self.nudge = self.nudge, ""
+        return text
+
+    def guard_after_tools(self):
+        """После раунда инструментов: слишком много ошибок подряд — отключаем инструменты, модель отвечает по тому, что есть."""
+        if self.release or self.err_streak < self.loop["errorStop"]:
+            return
+        self.release = True
+        self.stop = self.stop or "error_streak"
+        self.nudge = _STOP_NUDGE
+
     def _sees_images(self) -> bool:
         if ai_usage:
             return ai_usage.supports_vision(self.model)
         return str(self.model or "").lower().startswith("claude")
 
+    @staticmethod
+    def _key(name, inp):
+        try:
+            return (name, json.dumps(inp, sort_keys=True, ensure_ascii=False, default=str))
+        except Exception:
+            return (name, "")
+
+    def _pre_check(self, name, inp, key):
+        """Ответ без вызова инструмента: повтор неудачного вызова, дубль чтения, аргументы не по схеме. None — вызывать как обычно."""
+        if name in _NEUTRAL_TOOLS:
+            return None
+        fails = self.failed.get(key, 0)
+        if fails:
+            cls = self.fail_class.get(key, "")
+            retries = self.loop["sameCallRetries"] + (1 if (ai_diag and cls in ai_diag.TRANSIENT) else 0)
+            if fails > retries:
+                return {"error": "repeat_blocked", "repeat_blocked": True,
+                        "hint": "Этот вызов с теми же аргументами уже завершился ошибкой — повтор не поможет. Измени аргументы по подсказке "
+                                "прошлой ошибки или объясни пользователю, что не получилось."}
+        if self.loop["dedupeReads"] and name in _READ_TOOLS and self.done_reads.get(key) == self.writes:
+            return {"duplicate": True, "note": "Эти же данные ты уже получил выше в этом запросе, и с тех пор ничего не менялось — используй их."}
+        if self.loop["validateArgs"]:
+            schema = next((t.get("input_schema") for t in self.tools() if t["name"] == name), None)
+            bad = _check_args(inp, schema)
+            if bad:
+                return {"error": "bad_args", **bad,
+                        "hint": "Недостаёт обязательных полей или значение не из допустимых — исправь вызов по схеме инструмента и повтори один раз."}
+        return None
+
     def run_tool(self, name, inp, site_url):
         inp = inp if isinstance(inp, dict) else {}
-        if self.allowed and name not in self.allowed:
+        t0 = time.monotonic()
+        key = self._key(name, inp)
+        exc = None
+        pre = self._pre_check(name, inp, key)
+        if pre is not None:
+            output = pre
+        elif self.allowed and name not in self.allowed:
             output = {"error": "этот инструмент недоступен в фоновом режиме"}
         elif name == "tools_more" and self.groups is not None:
             output = self.expand(inp)
@@ -7557,8 +7730,17 @@ class _TurnState:
                 with notes_docs.vision_scope(self._sees_images()):
                     output = execute_assistant_tool(name, inp, self.app, site_url, self.with_tg)
             except Exception as e:
-                output = {"error": str(e)}
-        self.note(name, inp, output)
+                exc = e
+                output = {"error": f"внутренняя ошибка инструмента ({e.__class__.__name__}): {str(e)[:200]}"}
+        if isinstance(output, dict) and output.get("error") and not output.get("hint") and not output.get("needs_confirmation"):
+            try:
+                hint = _error_hint(name, inp, output, self.app, self.names(), self.groups is not None)
+            except Exception:
+                hint = ""
+            if hint:
+                output = dict(output, hint=hint)
+        failed = self.note(name, inp, output)
+        self._diag_tool(name, inp, key, output, failed, exc, time.monotonic() - t0)
         return output
 
     def note(self, name, inp, output):
@@ -7566,24 +7748,113 @@ class _TurnState:
         failed = isinstance(output, dict) and bool(output.get("error")) and not output.get("needs_confirmation")
         if isinstance(output, dict) and output.get("needs_confirmation"):
             self.out["confirm"] = True
-        try:
-            key = (name, json.dumps(inp, sort_keys=True, ensure_ascii=False, default=str))
-        except Exception:
-            key = (name, "")
+        key = self._key(name, inp)
         repeat = self.seen.get(key) is True and failed
         self.seen[key] = failed
+        blocked = failed and bool(output.get("repeat_blocked"))
         if failed:
             self.err_streak += 1
-            self.out["tool_errors"] += 1
+            if blocked:
+                self.out["blocked"] += 1
+            else:
+                self.failed[key] = self.failed.get(key, 0) + 1
+                if ai_diag:
+                    self.fail_class[key] = ai_diag.classify_error(output, None)
+                self.out["tool_errors"] += 1
         else:
             self.err_streak = 0
+            if isinstance(output, dict) and output.get("duplicate"):
+                self.out["dups"] += 1
+            elif name in _READ_TOOLS:
+                self.done_reads[key] = self.writes
+            elif name not in _NEUTRAL_TOOLS and not (isinstance(output, dict) and output.get("needs_confirmation")):
+                self.writes += 1
         if self.err_streak >= 2:
             self.escalate("errors")
         elif repeat:
             self.escalate("repeat")
+        return failed
+
+    # диагностика (ai_diag): только имена, числа, хэши и категории
+    def _diag_tool(self, name, inp, key, output, failed, exc, secs):
+        if not ai_diag:
+            return
+        try:
+            body = {k: v for k, v in output.items() if k != "_image"} if isinstance(output, dict) else output
+            size = len(json.dumps(body, ensure_ascii=False, default=str))
+            lim = self.loop["resultMaxChars"]
+            trunc = bool(lim and size > lim and not _NO_TRUNC_TOOL.search(name or ""))
+            cls = ai_diag.classify_error(output, exc) if failed else ""
+            blocked = failed and bool(output.get("repeat_blocked"))
+            ai_diag.record("tool", turn=ai_usage.current_turn_id() if ai_usage else "", func=self.func, step=self.step, name=str(name)[:60],
+                           ok=not failed, err=cls or None, ms=round(secs * 1000), res=size, trunc=trunc or None,
+                           repeat=(key in self.calls) or None, repeat_err=(self.failed.get(key, 0) > (1 if failed and not blocked else 0)) or None,
+                           dup=bool(isinstance(output, dict) and output.get("duplicate")) or None,
+                           args=ai_diag.args_hash(inp), blocked=blocked or None)
+        except Exception as e:
+            print(f"  ai diag tool: {e.__class__.__name__}", flush=True)
+        self.calls.add(key)
+
+    def _prefix_info(self) -> dict:
+        key = bool(self.release)
+        if key not in self._pfx:
+            static, dynamic = self._parts()
+            tools = [] if self.release else (self.openai_tools() if self.provider == "openai" else self.claude_tools())
+            tj = json.dumps(tools, ensure_ascii=False, default=str)
+            self._pfx[key] = {"sys_chars": len(static) + len(dynamic), "static_chars": len(static), "tools_n": len(tools), "tools_chars": len(tj),
+                              "sys_hash": ai_diag.text_hash(static), "tools_hash": ai_diag.text_hash(tj),
+                              "prefix": ai_diag.text_hash(static + "\n" + tj)}
+        return self._pfx[key]
+
+    def diag_step(self, usage: dict, convo: list):
+        if not ai_diag:
+            return
+        try:
+            u = usage or {}
+            info = self._prefix_info()
+            hist = sum(_msg_chars(m) for m in convo)
+            self.out["hist_msgs"] = len(convo)
+            ai_diag.record("step", turn=ai_usage.current_turn_id() if ai_usage else "", func=self.func, role=self.role, model=self.model,
+                           effort=self.effort or "", step=self.step, **{"in": u.get("in", 0)}, cached=u.get("cached", 0), out=u.get("out", 0),
+                           reasoning=u.get("reasoning", 0), hist_msgs=len(convo), hist_chars=hist, res_chars=self.res_chars,
+                           cache=bool(self.cache), compact=bool(self.compact), grp=self.groups is not None, release=self.release or None, **info)
+        except Exception as e:
+            print(f"  ai diag step: {e.__class__.__name__}", flush=True)
+
+    def dump(self, name, output) -> str:
+        """Результат инструмента строкой для модели; слишком длинный (resultMaxChars) обрезается с пометкой, файлы и вложения — нет."""
+        s = json.dumps(output, ensure_ascii=False)
+        lim = self.loop["resultMaxChars"]
+        if lim and len(s) > lim and not _NO_TRUNC_TOOL.search(name or ""):
+            n = len(s)
+            s = s[:lim] + f" …[РЕЗУЛЬТАТ ОБРЕЗАН: показано {lim} из {n} знаков — сузь запрос: период, фильтр или конкретный раздел]"
+            self.out["trunc"] += 1
+        self.res_chars += len(s)
+        return s
+
+    def claude_messages(self, convo: list) -> list:
+        """Claude: со второго шага ставим точку кэша на последний блок — результаты инструментов предыдущих шагов не оплачиваются заново."""
+        if not self.cache or self.step < 2 or not convo:
+            return convo
+        last = convo[-1]
+        c = last.get("content")
+        if isinstance(c, str):
+            if not c:
+                return convo
+            blocks = [{"type": "text", "text": c}]
+        elif isinstance(c, list) and c:
+            blocks = [dict(b) if isinstance(b, dict) else b for b in c]
+        else:
+            return convo
+        tail = blocks[-1]
+        if not isinstance(tail, dict) or (tail.get("type") == "text" and not tail.get("text")):
+            return convo
+        blocks[-1] = dict(tail, cache_control={"type": "ephemeral"})
+        return convo[:-1] + [dict(last, content=blocks)]
 
     def finish(self, ok: bool):
         self.out["ok"] = bool(ok)
+        self.out["stop"] = self.stop or ("done" if ok else "failed")
 
 
 def _assistant_loop_claude(history: list, api_key: str, model: str, app: dict, site_url: str, with_tg: bool = False,
@@ -7600,8 +7871,14 @@ def _assistant_loop_claude(history: list, api_key: str, model: str, app: dict, s
     carried = ""        # текст уже выданных кусков, если ответ упёрся в лимит токенов
     continuations = 0
     while ts.next_round():
+        nudge = ts.take_nudge()
+        if nudge:
+            if convo and convo[-1].get("role") == "user" and isinstance(convo[-1].get("content"), list):
+                convo[-1]["content"].append({"type": "text", "text": nudge})
+            else:
+                convo.append({"role": "user", "content": nudge})
         try:
-            payload = {"model": ts.model, "max_tokens": 8192, "system": ts.claude_system(), "messages": convo}
+            payload = {"model": ts.model, "max_tokens": 8192, "system": ts.claude_system(), "messages": ts.claude_messages(convo)}
             if not ts.release:
                 payload["tools"] = ts.claude_tools()
             r = requests.post(
@@ -7625,7 +7902,9 @@ def _assistant_loop_claude(history: list, api_key: str, model: str, app: dict, s
 
         resp = r.json()
         if ai_usage:
-            _log_call("claude", ts.model, role, func, "", ai_usage.usage_from_claude(resp.get("usage")), ts.step, ts.call_meta())
+            u = ai_usage.usage_from_claude(resp.get("usage"))
+            _log_call("claude", ts.model, role, func, "", u, ts.step, ts.call_meta())
+            ts.diag_step(u, convo)
         content = resp.get("content", [])
         tool_uses = [b for b in content if b.get("type") == "tool_use"]
         texts = "\n".join(b.get("text", "") for b in content if b.get("type") == "text").strip()
@@ -7651,7 +7930,7 @@ def _assistant_loop_claude(history: list, api_key: str, model: str, app: dict, s
                 background = True
             # Картинка из чата (tg_get_file) уходит модели image-блоком внутри результата.
             img = output.pop("_image", None) if isinstance(output, dict) else None
-            out_json = json.dumps(output, ensure_ascii=False)
+            out_json = ts.dump(tu.get("name"), output)
             tool_results.append({
                 "type": "tool_result", "tool_use_id": tu.get("id"),
                 "content": out_json if not img else [
@@ -7661,6 +7940,8 @@ def _assistant_loop_claude(history: list, api_key: str, model: str, app: dict, s
         if background:
             ts.release = True
             tool_results.append({"type": "text", "text": _BACKGROUND_NUDGE})
+        else:
+            ts.guard_after_tools()
         convo.append({"role": "user", "content": tool_results})
     ts.finish(False)
     return None, nav_links
@@ -7681,10 +7962,15 @@ def _assistant_loop_openai(history: list, api_key: str, model: str, app: dict, s
     carried = ""
     continuations = 0
     while ts.next_round():
+        nudge = ts.take_nudge()
+        if nudge:
+            convo.append({"role": "user", "content": nudge})
         res = _openai_step(api_key, ts.model, ts.effort, ts.openai_system() + convo,
-                           [] if ts.release else ts.openai_tools(), ("jarvis-" + func) if cache else "")
+                           [] if ts.release else ts.openai_tools(), ("jarvis-" + func) if cache else "", ts.retention if cache else "")
         if ai_usage:
-            _log_call("openai", ts.model, role, func, res["effort"], ai_usage.usage_from_openai(res["usage"]), ts.step, ts.call_meta())
+            u = ai_usage.usage_from_openai(res["usage"])
+            _log_call("openai", ts.model, role, func, res["effort"], u, ts.step, ts.call_meta())
+            ts.diag_step(u, convo)
         tool_calls = res["tool_calls"]
         if not tool_calls:
             part = res["content"]
@@ -7714,10 +8000,12 @@ def _assistant_loop_openai(history: list, api_key: str, model: str, app: dict, s
             img = output.pop("_image", None) if isinstance(output, dict) else None
             if img:
                 pending_images.append(img)
-            convo.append({"role": "tool", "tool_call_id": tc.get("id"), "content": json.dumps(output, ensure_ascii=False)})
+            convo.append({"role": "tool", "tool_call_id": tc.get("id"), "content": ts.dump(fn.get("name"), output)})
         if background:
             ts.release = True
             convo.append({"role": "user", "content": _BACKGROUND_NUDGE})
+        else:
+            ts.guard_after_tools()
         if pending_images:   # у OpenAI картинок в результате инструмента нет — отдельным сообщением после всех tool-ответов
             convo.append({"role": "user", "content": [{"type": "text", "text": "Изображение из результата инструмента:"}] + [
                 {"type": "image_url", "image_url": {"url": f"data:{i['media_type']};base64,{i['b64']}"}} for i in pending_images]})
@@ -7919,6 +8207,16 @@ def _record_turn(stats: dict, cfg: dict, func: str, text: str, chat_id=None):
                              selfreview=any(str(t).startswith("ai_cost_") for t in stats.get("tools") or []))
     except Exception as e:
         print(f"  ai usage turn: {e}", flush=True)
+    if ai_diag:
+        try:
+            ai_diag.record("turn", turn=ai_usage.current_turn_id(), func=func, role=stats.get("role") or "main", model=stats.get("model") or "",
+                           steps=stats.get("steps", 0), ok=bool(stats.get("ok", False)),
+                           stop=stats.get("stop") or ("done" if stats.get("ok") else "failed"), tool_calls=len(stats.get("tools") or []),
+                           tool_errors=stats.get("tool_errors", 0), blocked=stats.get("blocked", 0), dups=stats.get("dups", 0),
+                           trunc=stats.get("trunc", 0), esc=stats.get("esc") or "", groups=stats.get("groups") or [],
+                           tools_more=stats.get("tools_more", 0), cache=stats.get("cache"), hist_msgs=stats.get("hist_msgs", 0))
+        except Exception as e:
+            print(f"  ai diag turn: {e.__class__.__name__}", flush=True)
 
 
 def _handle_assistant_message(token: str, chat_id, text: str, images: list, message_id,
@@ -8265,14 +8563,59 @@ def _aicost_routing() -> dict:
             "hint": "" if n else "Никто не получит отчёт: включите «Расход ИИ» для чата в Настройки → Маршрутизация."}
 
 
+def _aicost_prefix_now(app) -> dict:
+    """Размеры и хэши префикса запроса при текущих настройках (только числа, имена и хэши): для выгрузки диагностики.
+    Считается для личного чата владельца с полным набором инструментов; динамическая часть (дата, «База данных») — отдельно."""
+    cfg = _ai_models_cfg(app)
+    static, dynamic = build_assistant_system_prompt(app, True, groups=None, compact=bool(cfg.get("compactPrompt")), split=True)
+    tools = [{"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["input_schema"]}}
+             for t in _assistant_tool_list(app, True)]
+    tj = json.dumps(tools, ensure_ascii=False, default=str)
+    sizes = sorted(((len(json.dumps(t, ensure_ascii=False, default=str)), t["function"]["name"]) for t in tools), reverse=True)[:15]
+    return {"with_tg": True, "groups": "all", "compact": bool(cfg.get("compactPrompt")), "promptCache": bool(cfg.get("promptCache")),
+            "static_chars": len(static), "dynamic_chars": len(dynamic), "tools_n": len(tools), "tools_chars": len(tj),
+            "sys_hash": ai_diag.text_hash(static), "tools_hash": ai_diag.text_hash(tj), "prefix": ai_diag.text_hash(static + "\n" + tj),
+            "biggestTools": [{"name": n, "chars": c} for c, n in sizes], "loop": cfg.get("loop")}
+
+
+def _aicost_export(app, days: int) -> dict:
+    try:
+        cur = _aicost_prefix_now(app)
+    except Exception as e:
+        cur = {"error": e.__class__.__name__}
+    return cost_review.build_export(app, days, current=cur)
+
+
+def _aicost_send_file(filename: str, text: str):
+    """Файл в текущий чат с ботом; None — чата нет (сайт, голос, плановая задача)."""
+    ctx = tg_bot.get_ctx() if tg_bot else None
+    if ctx is None:
+        return None
+    r = tg_bot.file_send(ctx, filename=filename, content=text, caption="Выгрузка диагностики расхода ИИ: без текстов, аргументов и ключей.")
+    return {"ok": bool(r.get("ok")), "sent": bool(r.get("ok")), **({"error": r["error"]} if r.get("error") else {})}
+
+
 def _aicost_env(app) -> dict:
     return {"llm": _aicost_llm(app), "send": _aicost_send, "save_config": _aicost_save_config, "routing": _aicost_routing,
-            "in_plan": bool(getattr(_plan_scope, "on", False))}
+            "in_plan": bool(getattr(_plan_scope, "on", False)), "export": lambda days: _aicost_export(app, days),
+            "send_file": _aicost_send_file}
+
+
+_aicost_prune_at = 0.0
 
 
 def _aicost_tick(now_msk_=None):
+    global _aicost_prune_at
     if not cost_review:
         return
+    if ai_diag:
+        try:
+            ai_diag.set_config(((load_app_data() or {}).get(cost_review.CONFIG_KEY) or {}).get("diag"))
+            if time.time() - _aicost_prune_at > 3600:
+                _aicost_prune_at = time.time()
+                ai_diag.prune()
+        except Exception as e:
+            print(f"  ai diag prune: {e.__class__.__name__}", flush=True)
 
     def llm(system: str, user: str, max_tokens: int = 600) -> dict:
         fn = _aicost_llm(load_app_data())
@@ -14866,6 +15209,24 @@ class JarvisHandler(SimpleHTTPRequestHandler):
                     "lastReport": {k: v for k, v in (st.get("lastReport") or {}).items() if k != "digest"} or None,
                     "next": cost_review._next_report(cfg),
                 })
+            elif route == "/api/aicost/export":
+                try:
+                    days = max(1, min(int((q.get("days") or [cfg["view"]["days"]])[0]), cost_review.MAX_PERIOD_DAYS))
+                except ValueError:
+                    days = cfg["view"]["days"]
+                if not (ai_diag and _aicost_owner_ok()):
+                    self._json(200, {"ok": False, "error": "Выгрузка недоступна."})
+                    return
+                body = json.dumps(_aicost_export(app, days), ensure_ascii=False, indent=1).encode("utf-8")
+                fname = f"jarvis-ai-diagnostics-{days}d-{datetime.now(MSK).strftime('%Y%m%d-%H%M')}.json"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self._cors()
+                self.end_headers()
+                self.wfile.write(body)
             elif route == "/api/aicost/turn":
                 card = cost_review.find_card((q.get("id") or [""])[0])
                 self._json(200, {"ok": True, "card": cost_review.public_card(card, cfg)} if card

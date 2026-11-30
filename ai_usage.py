@@ -76,6 +76,34 @@ ROLES = {
 TASK_ROLES = ["studyBrief", "triage", "title", "notesTargets", "healthExtract"]
 
 
+# prompt_cache_retention OpenAI: "" — не передавать (по умолчанию API), in_memory — 5–10 минут, 24h — расширенный кэш (поддерживают не все модели)
+CACHE_RETENTIONS = ("", "in_memory", "24h")
+
+# Защита цикла ассистента от пустых шагов (jarvis._TurnState). Границы — (мин, макс).
+LOOP_DEFAULTS = {"maxSteps": 8, "sameCallRetries": 0, "errorStop": 4, "resultMaxChars": 30000,
+                 "dedupeReads": True, "validateArgs": True, "finalAnswerOnLimit": True}
+LOOP_LIMITS = {"maxSteps": (2, 40), "sameCallRetries": (0, 5), "errorStop": (2, 20), "resultMaxChars": (0, 500000)}
+
+
+def loop_cfg(raw) -> dict:
+    """Настройки защиты цикла с границами; чужие и битые значения заменяются значениями по умолчанию.
+    resultMaxChars = 0 — размер результатов инструментов не ограничивать."""
+    out = dict(LOOP_DEFAULTS)
+    raw = raw if isinstance(raw, dict) else {}
+    for k, (lo, hi) in LOOP_LIMITS.items():
+        try:
+            v = int(float(raw.get(k, out[k])))
+        except (TypeError, ValueError):
+            continue
+        out[k] = max(lo, min(hi, v))
+    if out["resultMaxChars"] and out["resultMaxChars"] < 2000:
+        out["resultMaxChars"] = 2000
+    for k in ("dedupeReads", "validateArgs", "finalAnswerOnLimit"):
+        if isinstance(raw.get(k), bool):
+            out[k] = raw[k]
+    return out
+
+
 def default_ai_models() -> dict:
     return {
         "enabled": True,
@@ -92,8 +120,10 @@ def default_ai_models() -> dict:
         "escalationDailyLimit": 40,
         "toolGroups": False,
         "promptCache": True,
+        "cacheRetention": "",
         "compactPrompt": True,
         "turnLog": True,
+        "loop": dict(LOOP_DEFAULTS),
         "prev": None,
     }
 
@@ -111,6 +141,9 @@ def normalize(settings) -> dict:
             out[k] = {"provider": provider_of(model) if model else "", "model": model, "effort": str(v.get("effort") or "").strip()}
         elif k in base:
             out[k] = v
+    out["loop"] = loop_cfg(cur.get("loop"))
+    if out.get("cacheRetention") not in CACHE_RETENTIONS:
+        out["cacheRetention"] = ""
     try:
         out["escalationDailyLimit"] = max(0, int(out.get("escalationDailyLimit") or 0))
     except (TypeError, ValueError):

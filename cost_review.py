@@ -25,6 +25,11 @@ from pathlib import Path
 
 import ai_usage
 
+try:
+    import ai_diag
+except Exception:   # диагностика необязательна: анализ работает и без неё
+    ai_diag = None
+
 SKILL_ID = "ai_cost_review"
 CONFIG_KEY = "aiCostReview"
 STATE_NAME = "jarvis_ai_review.json"
@@ -54,11 +59,13 @@ DEFAULTS = {
     "report": {"enabled": False, "weekday": 1, "time": "09:00", "periodDays": 7, "sendIfNoChange": False, "changePct": 20,
                "mode": "template"},
     "thresholds": {"expensiveTurnUsd": 0.03, "manySteps": 6, "bigInputTokens": 20000, "lowCachePct": 40, "escalationPct": 15,
-                   "backgroundPct": 40, "reasoningPct": 40, "fullSetPct": 30, "expensiveModelIn": 2.0, "toolsMorePerTurn": 0.3},
+                   "backgroundPct": 40, "reasoningPct": 40, "fullSetPct": 30, "expensiveModelIn": 2.0, "toolsMorePerTurn": 0.3,
+                   "toolFailPct": 15, "stopPct": 5, "prefixChangePct": 20},
     "view": {"days": 7, "top": 10, "sections": {"daily": True, "roles": True, "models": True, "funcs": True, "top": True, "findings": True}},
     "repeatFlag": False,
     "sendText": False,
     "comment": {"dailyLimit": 10, "maxChars": 1500},
+    "diag": {"enabled": True, "retentionDays": 30, "maxMb": 20},
 }
 
 # (min, max, целое)
@@ -70,6 +77,8 @@ _LIMITS = {
     ("thresholds", "reasoningPct"): (0, 100, False), ("thresholds", "fullSetPct"): (0, 100, False),
     ("thresholds", "expensiveModelIn"): (0.01, 1000, False), ("thresholds", "toolsMorePerTurn"): (0, 20, False),
     ("view", "days"): (1, MAX_PERIOD_DAYS, True), ("view", "top"): (1, 50, True),
+    ("thresholds", "toolFailPct"): (1, 100, False), ("thresholds", "stopPct"): (1, 100, False), ("thresholds", "prefixChangePct"): (1, 100, False),
+    ("diag", "retentionDays"): (1, 120, True), ("diag", "maxMb"): (1, 200, True),
     ("comment", "dailyLimit"): (0, 200, True), ("comment", "maxChars"): (300, 4000, True),
 }
 _ENUMS = {("report", "mode"): ("template", "model")}
@@ -104,7 +113,7 @@ def _clean(raw) -> dict:
     """Поля настроек по умолчанию + значения из raw, приведённые к допустимым."""
     raw = raw if isinstance(raw, dict) else {}
     out = json.loads(json.dumps(DEFAULTS))
-    for sec in ("report", "thresholds", "view", "comment"):
+    for sec in ("report", "thresholds", "view", "comment", "diag"):
         src = raw.get(sec) if isinstance(raw.get(sec), dict) else {}
         for k, dv in DEFAULTS[sec].items():
             if k not in src or k == "sections":
@@ -173,7 +182,7 @@ def apply_changes(app, changes) -> dict:
 
 def _field_list():
     out = ["repeatFlag", "sendText"]
-    for sec in ("report", "thresholds", "view", "comment"):
+    for sec in ("report", "thresholds", "view", "comment", "diag"):
         out += [f"{sec}.{k}" for k in DEFAULTS[sec] if k != "sections"]
     out += [f"view.sections.{k}" for k in DEFAULTS["view"]["sections"]]
     return out
@@ -585,6 +594,50 @@ def period_findings(calls: list, turns: list, cards: list, cfg: dict) -> list:
     return out
 
 
+_FAIL_FIX = {
+    "bad_args": "Модель передаёт аргументы не по схеме. В ошибках уже есть подсказки, что не хватает и что допустимо; если не уходит — уточните описание полей инструмента.",
+    "unknown_name": "Модель называет несуществующий раздел, коллекцию или инструмент. В ошибке теперь перечислены допустимые значения; при частых сбоях проверьте описание и группы инструментов.",
+    "not_found": "Модель использует id, которого нет (выдумывает вместо чтения). Подсказка в ошибке отправляет её в get_data за актуальным id.",
+    "forbidden": "Инструмент вызывается там, где он недоступен (не владелец, фоновый режим). Проверьте, какие навыки и группы доступны в этом режиме.",
+    "disabled": "Инструмент вызывается, когда навык или интеграция выключены или не подключены. Проверьте переключатели навыков и ключи.",
+    "rate_limit": "Внешний сервис ограничивает частоту — не вина промпта; уменьшите частоту обращений.",
+    "timeout": "Внешний сервис не отвечает вовремя — проверьте подключение интеграции.",
+    "network": "Сбои связи с внешним сервисом — проверьте интеграцию, это не вина промпта.",
+    "exception": "Инструмент падает с исключением на сервере — нужен разбор по логам сервера (в журнал попадает только факт и класс).",
+    "repeat_blocked": "Модель повторяла один и тот же неудачный вызов; защита остановила повтор, не оплачивая пустой шаг.",
+    "too_large": "Результат или файл слишком велик — сузьте запрос.",
+    "other": "Тип ошибки не опознан; посмотрите на сам инструмент.",
+}
+
+
+def diag_findings(failures: list, stops: dict, prefix: dict, cfg: dict) -> list:
+    """Выводы по журналу диагностики (ai_diag): какие инструменты падают, как часто срабатывает защита, стабилен ли префикс."""
+    th = cfg["thresholds"]
+    out = []
+    bad = [f for f in failures if f["calls"] >= 5 and f["fails"] and f["failPct"] >= th["toolFailPct"]]
+    for f in bad[:3]:
+        cls, n = max(f["classes"].items(), key=lambda kv: kv[1])
+        out.append(_f("tool_failures", "warn", f"Инструмент {f['name']} часто падает",
+                      f"{f['fails']} сбоев из {f['calls']} вызовов ({f['failPct']}%), чаще всего — «{cls}» ({n}).", _FAIL_FIX.get(cls, "")))
+    turns = sum(stops.values())
+    cut = stops.get("step_limit", 0) + stops.get("error_streak", 0)
+    if turns >= 5 and _share(cut, turns) >= th["stopPct"]:
+        out.append(_f("stops", "warn", "Ходы останавливает лимит шагов или ошибки подряд",
+                      f"{cut} из {turns} ходов ({_share(cut, turns)}%): лимит шагов — {stops.get('step_limit', 0)}, ошибки подряд — {stops.get('error_streak', 0)}.",
+                      "Откройте карточки таких ходов и таблицу «Какие инструменты падают»; лимит шагов и защита настраиваются в «Защита от повторов»."))
+    for x in (prefix.get("byFunc") or []):
+        if x["turns"] >= 5 and _share(x["changes"], x["turns"] - 1) >= th["prefixChangePct"]:
+            part = ("промпта" if x["sysChanges"] >= x["toolsChanges"] else "набора инструментов")
+            fix = ("Стабильная часть промпта меняется между ходами: проверьте, включён ли «Кэш и промпт», и что не меняются навыки/настройки, влияющие на текст."
+                   if x["sysChanges"] >= x["toolsChanges"] else
+                   "Набор инструментов меняется между ходами (группы выбираются по смыслу запроса): это сбрасывает кэш; выключите группы или смотрите, какие группы подключаются.")
+            out.append(_f("prefix_unstable", "warn", f"Префикс запроса «{FUNC_LABELS.get(x['func'], x['func'])}» часто меняется",
+                          f"Менялся в {x['changes']} из {x['turns'] - 1} переходов между ходами (из-за {part}); кэш на шагах без смены — "
+                          f"{x['cachePctSame'] if x['cachePctSame'] is not None else '—'}%, со сменой — {x['cachePctChanged'] if x['cachePctChanged'] is not None else '—'}%.", fix))
+            break
+    return out
+
+
 def analyze(days: int, cfg: dict, now: float = None, top: int = None) -> dict:
     now = now if now is not None else _now()
     days = max(1, min(int(days or 7), MAX_PERIOD_DAYS))
@@ -617,6 +670,15 @@ def analyze(days: int, cfg: dict, now: float = None, top: int = None) -> dict:
         x["usd"] = round(x["usd"], 4)
         x["avg"] = round(x["usd"] / x["turns"], 4) if x["turns"] else 0
     findings = period_findings(calls, turns, cards, cfg) if calls else []
+    diag = {"toolFailures": [], "stops": {}, "prefix": {"byFunc": []}, "file": {}}
+    if ai_diag:
+        try:
+            drows = ai_diag.read_rows(days, now)
+            diag = {"toolFailures": ai_diag.tool_failures(days, now, drows), "stops": ai_diag.stop_reasons(days, now, drows),
+                    "prefix": ai_diag.prefix_stats(days, now, drows), "file": ai_diag.file_info(), "enabled": ai_diag.get_config()["enabled"]}
+            findings += diag_findings(diag["toolFailures"], diag["stops"], diag["prefix"], cfg)
+        except Exception:
+            pass
     not_measured = []
     if not calls:
         not_measured.append("За период нет записей журнала: расход не измерялся (бот не отвечал или журнал новый).")
@@ -624,6 +686,8 @@ def analyze(days: int, cfg: dict, now: float = None, top: int = None) -> dict:
         not_measured.append("Часть ходов записана до появления turn_id: по ним нет шагов и токенов, только итог.")
     if not any("grp" in t for t in turns):
         not_measured.append("Режим групп инструментов у ходов этого периода не записан — правило «полный набор» не применялось.")
+    if ai_diag and not diag["toolFailures"] and not diag["stops"]:
+        not_measured.append("Журнал диагностики за период пуст (выключен или новый): ошибки инструментов, причины остановок и стабильность префикса не измерены.")
     not_measured.append("Качество и пользу ответов измерить нельзя: показаны только признаки проблем (ошибки, эскалации, повторы).")
     exp = [c for c in ranked if c["usd"] >= cfg["thresholds"]["expensiveTurnUsd"]]
     return {
@@ -637,7 +701,7 @@ def analyze(days: int, cfg: dict, now: float = None, top: int = None) -> dict:
                     "avgSteps": round(sum(t.get("steps", 0) for t in chat_turns) / len(chat_turns), 1) if chat_turns else 0},
         "top": [public_card(c, cfg, steps=False) for c in ranked],
         "expensive": {"count": len(exp), "usd": round(sum(c["usd"] for c in exp), 4)},
-        "findings": findings, "notMeasured": not_measured,
+        "findings": findings, "notMeasured": not_measured, "diag": diag,
         "digest": {"usd": total["usd"], "codes": sorted({f["code"] for f in findings if f["level"] == "warn"})},
     }
 
@@ -645,7 +709,8 @@ def analyze(days: int, cfg: dict, now: float = None, top: int = None) -> dict:
 def compact_analysis(a: dict, focus: str = "all", limit_lines: int = 5) -> dict:
     """Короткий вид для инструмента ассистента: без длинных списков, чтобы не раздувать контекст хода."""
     focus_codes = {"expensive": ("expensive_turns", "expensive_model", "loops"), "cache": ("low_cache",), "escalation": ("escalation",),
-                   "background": ("background",), "reasoning": ("reasoning",), "tools": ("full_set", "tools_more")}
+                   "background": ("background",), "reasoning": ("reasoning",), "tools": ("full_set", "tools_more"),
+                   "errors": ("tool_failures", "stops"), "prefix": ("prefix_unstable", "low_cache")}
     fs = a["findings"]
     if focus in focus_codes:
         fs = [f for f in fs if f["code"] in focus_codes[focus]]
@@ -654,7 +719,8 @@ def compact_analysis(a: dict, focus: str = "all", limit_lines: int = 5) -> dict:
     out = {"days": a["days"], "total": a["total"], "prevUsd": prev, "change": chg,
            "expensive": a["expensive"], "findings": [{k: f[k] for k in ("code", "level", "title", "text", "fix")} for f in fs],
            "byFunc": a["byFunc"][:limit_lines], "byRole": a["byRole"][:limit_lines], "byModel": a["byModel"][:limit_lines],
-           "byType": a["byType"][:limit_lines], "quality": a["quality"], "notMeasured": a["notMeasured"]}
+           "byType": a["byType"][:limit_lines], "quality": a["quality"], "notMeasured": a["notMeasured"],
+           "toolFailures": [x for x in a["diag"]["toolFailures"] if x["fails"]][:limit_lines], "stops": a["diag"]["stops"]}
     if a["total"]["unpricedCalls"]:
         out["warning"] = "У части запросов цена не определена — итог занижен."
     return out
@@ -932,18 +998,21 @@ SKILLS = [
          "«сколько я трачу на ИИ», «почему вчера было дорого», «что поменять». Данные — только числа из журнала расхода (без текстов запросов). "
          "Раз в неделю может присылать отчёт в бот (включается в Настройки → Ассистент → «Анализ использования нейросетей»: день, время, пороги, "
          "слать ли без изменений, шаблон или пересказ моделью). Может менять настройки самого навыка и запускать отчёт сейчас; модели и рассуждения "
-         "(aiModels) сам не меняет, только советует. Где цена не определена (Claude, неизвестная модель), так и пишет. Качество ответов не оценивает."
+         "(aiModels) сам не меняет, только советует. Где цена не определена (Claude, неизвестная модель), так и пишет. Качество ответов не оценивает. "
+         "Расширенный журнал диагностики (включён по умолчанию, хранится 30 дней, настраивается): какие инструменты падают и каким классом ошибки, "
+         "причины остановки ходов, стабильность префикса промпта для кэша — только имена, числа и хэши, без текстов и аргументов. "
+         "Выгрузку для разбора можно скачать кнопкой в разделе «Анализ использования нейросетей» или попросить ассистента прислать файл."
      ),
      "tools": ["ai_cost_review", "ai_cost_summary", "ai_cost_top_turns", "ai_cost_turn", "ai_cost_explain", "ai_cost_last_report",
-               "ai_cost_settings", "ai_cost_settings_update", "ai_cost_report_now"]},
+               "ai_cost_settings", "ai_cost_settings_update", "ai_cost_report_now", "ai_cost_tool_failures", "ai_cost_export"]},
 ]
 
 _S = {"type": "string"}
 _DAYS = {"type": "integer", "description": "Период в днях, 1–120 (по умолчанию из настроек)."}
 TOOLS = [
     {"name": "ai_cost_review",
-     "description": "Сводка расхода ИИ за период: итог, сравнение с прошлым, находки с причинами и советами. focus: all|expensive|cache|escalation|background|reasoning|tools.",
-     "input_schema": {"type": "object", "properties": {"days": _DAYS, "focus": {**_S, "enum": ["all", "expensive", "cache", "escalation", "background", "reasoning", "tools"]}}, "required": []}},
+     "description": "Сводка расхода ИИ за период: итог, сравнение с прошлым, находки с причинами и советами. focus: all|expensive|cache|escalation|background|reasoning|tools|errors|prefix.",
+     "input_schema": {"type": "object", "properties": {"days": _DAYS, "focus": {**_S, "enum": ["all", "expensive", "cache", "escalation", "background", "reasoning", "tools", "errors", "prefix"]}}, "required": []}},
     {"name": "ai_cost_summary",
      "description": "Агрегаты журнала расхода за период по day|role|model|func: запросы, токены, кэш, цена (у моделей без цены — unpriced).",
      "input_schema": {"type": "object", "properties": {"days": _DAYS, "by": {**_S, "enum": ["day", "role", "model", "func"]}}, "required": []}},
@@ -968,6 +1037,13 @@ TOOLS = [
                      "\"thresholds\":{\"expensiveTurnUsd\":0.05},\"repeatFlag\":true,\"sendText\":false}. Меняй только по просьбе пользователя. "
                      "Модели и рассуждения (aiModels) этим не меняются."),
      "input_schema": {"type": "object", "properties": {"changes": {"type": "object"}}, "required": ["changes"]}},
+    {"name": "ai_cost_tool_failures",
+     "description": "Какие инструменты чаще падают и каким классом ошибки, причины остановки ходов и стабильность префикса промпта (кэш) за период. Только имена и числа.",
+     "input_schema": {"type": "object", "properties": {"days": _DAYS, "limit": {"type": "integer"}}, "required": []}},
+    {"name": "ai_cost_export",
+     "description": ("Выгрузка диагностики для разбора (JSON с версией формата, настройками без ключей и описанием полей): в чате Telegram приходит файлом, "
+                     "в других местах — ссылкой на скачивание. Без текстов запросов, ответов, аргументов и секретов."),
+     "input_schema": {"type": "object", "properties": {"days": _DAYS}, "required": []}},
     {"name": "ai_cost_report_now",
      "description": "Собрать недельный отчёт сейчас. send=true — отправить в бот получателям категории «Расход ИИ»; по умолчанию только показать текст.",
      "input_schema": {"type": "object", "properties": {"send": {"type": "boolean"}, "days": _DAYS}, "required": []}},
@@ -981,11 +1057,12 @@ def prompt_section(state=None) -> str:
     if not skill_on(state):
         return ""
     return (
-        "РАСХОД ИИ (ai_cost_*). «Сколько я трачу на ИИ / почему дорого / как сэкономить» → ai_cost_review (сводка и находки), "
+        "РАСХОД ИИ (ai_cost_*). «Сколько я трачу на ИИ / почему дорого / как сэкономить» → ai_cost_review (сводка и находки; focus=errors — ошибки инструментов и остановки, prefix — стабильность кэша), ai_cost_tool_failures (какие инструменты падают), "
         "ai_cost_top_turns и ai_cost_turn (карточка хода). Объяснение моделью — ai_cost_explain: стоит денег, кэшируется, есть лимит; вызывай только по просьбе. "
         "Данные — числа и агрегаты, текстов запросов в них нет. Где цена не определена (Claude, неизвестная модель) — так и скажи, не выдумывай сумму. "
         "Качество ответов измерить нельзя: ошибки, эскалации и повторы — признаки проблемы, а не оценка. "
-        "Настройки навыка (расписание отчёта, пороги, получатели) — ai_cost_settings / ai_cost_settings_update, отчёт сейчас — ai_cost_report_now. "
+        "Выгрузка диагностики для разбора — ai_cost_export (файл в чат или ссылка). "
+        "Настройки навыка (расписание отчёта, пороги, получатели, журнал диагностики) — ai_cost_settings / ai_cost_settings_update, отчёт сейчас — ai_cost_report_now. "
         "Модели и рассуждения (aiModels) ты не меняешь: предложи пользователю сделать это в Настройки → Ассистент.\n\n"
     )
 
@@ -1053,6 +1130,37 @@ def execute(name: str, inp: dict, app: dict, env: dict) -> dict:
         if res.get("ok") and env.get("save_config"):
             env["save_config"](res["config"])
         return res
+    if name == "ai_cost_tool_failures":
+        days = _days_arg(inp, cfg)
+        if not ai_diag:
+            return {"error": "Журнал диагностики недоступен."}
+        try:
+            limit = max(1, min(int(inp.get("limit") or 10), 30))
+        except (TypeError, ValueError):
+            return {"error": "limit — целое"}
+        rows = ai_diag.read_rows(days)
+        fails = ai_diag.tool_failures(days, rows=rows)
+        return {"days": days, "enabled": ai_diag.get_config()["enabled"], "tools": [x for x in fails if x["fails"]][:limit], "totalTools": len(fails),
+                "stopReasons": ai_diag.stop_reasons(days, rows=rows), "prefix": ai_diag.prefix_stats(days, rows=rows)["byFunc"][:5],
+                "note": "Только имена инструментов и классы ошибок; аргументов и текстов в журнале нет." + ("" if rows else " Записей за период нет (журнал выключен или новый).")}
+    if name == "ai_cost_export":
+        days = _days_arg(inp, cfg)
+        if not (ai_diag and env.get("export")):
+            return {"error": "Выгрузка недоступна в этом режиме."}
+        data = env["export"](days)
+        blob = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        fname = f"jarvis-ai-diagnostics-{days}d-{datetime.now(MSK).strftime('%Y%m%d-%H%M')}.json"
+        res = {"days": days, "bytes": len(blob.encode("utf-8")), "filename": fname,
+               "rows": {k: len(v) for k, v in data["diag"].items()} | {"usageCalls": len(data["usage"]["calls"])}}
+        sent = env["send_file"](fname, blob) if env.get("send_file") else None
+        if sent is not None:
+            res.update(sent)
+            if sent.get("ok"):
+                res["note"] = "Файл отправлен в чат."
+            return res
+        res["url"] = f"/api/aicost/export?days={days}"
+        res["note"] = "Файл скачивается по ссылке на сайте (нужен вход) или кнопкой в «Анализ использования нейросетей»."
+        return res
     if name == "ai_cost_report_now":
         send = bool(inp.get("send"))
         run_cfg = dict(app or {})
@@ -1063,6 +1171,18 @@ def execute(name: str, inp: dict, app: dict, env: dict) -> dict:
         res = run_report(run_cfg, env.get("send"), env.get("llm"), force=True, deliver=send)
         return {k: v for k, v in res.items() if k != "digest"}
     return {"error": "unknown_tool"}
+
+
+def build_export(app: dict, days: int, current: dict = None) -> dict:
+    """Самодостаточная выгрузка диагностики за период (JSON): версия формата, настройки без ключей, описание полей, журналы без текстов."""
+    cfg = config(app)
+    days = max(1, min(int(days or cfg["view"]["days"]), MAX_PERIOD_DAYS))
+    a = analyze(days, cfg, top=10)
+    keep = ("days", "total", "prev", "byDay", "byRole", "byModel", "byFunc", "byType", "quality", "expensive", "notMeasured")
+    analysis = {k: a[k] for k in keep}
+    analysis["findings"] = [{k: f[k] for k in ("code", "level", "title", "text", "fix")} for f in a["findings"]]
+    return ai_diag.build_export(days, skill_config=cfg, ai_models=ai_usage.normalize((app or {}).get("settings") or {}),
+                                skills=(app or {}).get("telegramSkills") or {}, analysis=analysis, usage_rows=_rows(days), current=current)
 
 
 def _next_report(cfg: dict) -> str:

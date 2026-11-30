@@ -9403,9 +9403,10 @@ function AiSwitchRow({ title, desc, on, onChange, testid }) {
 // Журнал читается только агрегатами; текст запросов сюда не попадает.
 const AICOST_DEFAULTS = {
   report: { enabled: false, weekday: 1, time: '09:00', periodDays: 7, sendIfNoChange: false, changePct: 20, mode: 'template' },
-  thresholds: { expensiveTurnUsd: 0.03, manySteps: 6, bigInputTokens: 20000, lowCachePct: 40, escalationPct: 15, backgroundPct: 40, reasoningPct: 40, fullSetPct: 30, expensiveModelIn: 2, toolsMorePerTurn: 0.3 },
+  thresholds: { expensiveTurnUsd: 0.03, manySteps: 6, bigInputTokens: 20000, lowCachePct: 40, escalationPct: 15, backgroundPct: 40, reasoningPct: 40, fullSetPct: 30, expensiveModelIn: 2, toolsMorePerTurn: 0.3, toolFailPct: 15, stopPct: 5, prefixChangePct: 20 },
   view: { days: 7, top: 10, sections: { daily: true, roles: true, models: true, funcs: true, top: true, findings: true } },
   repeatFlag: false, sendText: false, comment: { dailyLimit: 10, maxChars: 1500 },
+  diag: { enabled: true, retentionDays: 30, maxMb: 20 },
 };
 const AICOST_WEEKDAYS = ['понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота', 'воскресенье'];
 const AICOST_PERIODS = [1, 3, 7, 14, 30, 60, 120];
@@ -9415,7 +9416,10 @@ const AICOST_THRESHOLDS = [
   ['lowCachePct', 'Мало кэша, % ниже', '1'], ['escalationPct', 'Много эскалаций, % ходов', '1'], ['backgroundPct', 'Фон дорогой, % расхода', '1'],
   ['reasoningPct', 'Много рассуждений, % выхода', '1'], ['fullSetPct', 'Полный набор инструментов, % ходов', '1'],
   ['expensiveModelIn', 'Дорогая модель, $ за 1M входа', '0.1'], ['toolsMorePerTurn', 'Докруток tools_more на ход', '0.1'],
+  ['toolFailPct', 'Инструмент падает, % вызовов', '1'], ['stopPct', 'Остановки хода, % ходов', '1'], ['prefixChangePct', 'Префикс меняется, % ходов', '1'],
 ];
+const AICOST_ERR_RU = { bad_args: 'неверные аргументы', unknown_name: 'неизвестное имя', not_found: 'не найдено', forbidden: 'нет доступа', disabled: 'выключено', rate_limit: 'лимит запросов', timeout: 'таймаут', network: 'сеть', too_large: 'слишком большой', exception: 'внутренняя ошибка', repeat_blocked: 'повтор заблокирован', other: 'другое' };
+const AICOST_STOP_RU = { done: 'нормальный конец', step_limit: 'лимит шагов', error_streak: 'ошибки подряд', failed: 'сбой' };
 
 function aicostMerge(server, local) {
   const l = local || {};
@@ -9651,6 +9655,17 @@ function AiCostSettings({ cfg, info, update, refresh }) {
         </div>
       </div>
 
+      <div className="space-y-3" data-testid="aicost-diag-settings">
+        <div className="text-sm font-medium">Журнал диагностики</div>
+        <AiSwitchRow title="Вести журнал диагностики" desc="По каждому ходу: шаги, токены, размеры промпта и инструментов, хэш начала запроса, ошибки инструментов и причина остановки. Только имена, числа, хэши и категории — без текстов и аргументов. Входит в резервную копию."
+          on={cfg.diag.enabled} onChange={v => update('diag', { enabled: v })} testid="aicost-diag-enabled" />
+        <div className="grid grid-cols-2 gap-3">
+          <AiCostNum label="Хранить, дней" value={cfg.diag.retentionDays} onChange={v => update('diag', { retentionDays: v })} testid="aicost-diag-days" />
+          <AiCostNum label="Лимит файла, МБ" value={cfg.diag.maxMb} onChange={v => update('diag', { maxMb: v })} testid="aicost-diag-mb" />
+        </div>
+        <p className="text-[11px] text-[var(--text-subtle)]">Старые записи удаляются по сроку, при превышении лимита — самые старые. Скачать выгрузку — на вкладке «Анализ».</p>
+      </div>
+
       <div className="space-y-3">
         <div className="text-sm font-medium">Комментарий ИИ и приватность</div>
         <AiSwitchRow title="Отмечать повтор вопроса" desc="Признак «пользователь переспросил» (проблема ответа). Хранится только да/нет, текст не сохраняется." on={cfg.repeatFlag}
@@ -9663,6 +9678,78 @@ function AiCostSettings({ cfg, info, update, refresh }) {
         </div>
         <p className="text-[11px] text-[var(--text-subtle)]">Модель комментария — роль «Фоновая» (Модели по ролям). Модели в настройках ассистент сам не меняет.</p>
       </div>
+    </div>
+  );
+}
+
+function AiCostDiag({ a, days }) {
+  const d = a.diag || {};
+  const [busy, setBusy] = React.useState(false);
+  const [msg, setMsg] = React.useState('');
+  const failing = (d.toolFailures || []).filter(x => x.fails || x.blocked || x.dups || x.truncated);
+  const stops = Object.entries(d.stops || {});
+  const stopsTotal = stops.reduce((n, [, v]) => n + v, 0);
+  const pfx = ((d.prefix || {}).byFunc || []);
+  const download = async () => {
+    setBusy(true); setMsg('');
+    try {
+      const r = await fetch(`/api/aicost/export?days=${days}`);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const blob = await r.blob();
+      const cd = r.headers.get('Content-Disposition') || '';
+      const name = (/filename="?([^";]+)"?/.exec(cd) || [])[1] || `jarvis-ai-diagnostics-${days}d.json`;
+      const url = URL.createObjectURL(blob);
+      const el = document.createElement('a');
+      el.href = url; el.download = name; document.body.appendChild(el); el.click(); el.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setMsg(`Файл ${name} · ${aiFmtNum(Math.round(blob.size / 1024))} КБ`);
+    } catch (e) { setMsg('Не удалось скачать: ' + e.message); }
+    setBusy(false);
+  };
+  return (
+    <div className="space-y-3" data-testid="aicost-diag">
+      <div className="text-sm font-medium">Ошибки инструментов, остановки и кэш</div>
+      {d.enabled === false && <p className="text-xs text-amber-800">Журнал диагностики выключен (Настройки → «Журнал диагностики»): данных ниже не будет.</p>}
+      {failing.length === 0
+        ? <p className="text-xs text-[var(--text-muted)]" data-testid="aicost-diag-empty">За период нет записанных сбоев инструментов{(d.file || {}).exists ? '.' : ' — журнал ещё пуст.'}</p>
+        : (
+          <div className="space-y-1" data-testid="aicost-tool-failures">
+            {failing.slice(0, 15).map(x => (
+              <div key={x.name} className="rounded-lg border border-[var(--border)] px-2.5 py-1.5 text-xs">
+                <div className="flex items-baseline gap-2"><span className="font-mono flex-1 min-w-0 truncate">{x.name}</span>
+                  <span className="text-[var(--text-muted)] tabular-nums">{x.fails} из {x.calls} ({x.failPct}%)</span></div>
+                <div className="text-[var(--text-muted)] mt-0.5">
+                  {Object.entries(x.classes || {}).map(([k, n]) => `${AICOST_ERR_RU[k] || k}: ${n}`).join(' · ') || 'без ошибок'}
+                  {x.blocked ? ` · повторов заблокировано ${x.blocked}` : ''}{x.dups ? ` · дублей чтения ${x.dups}` : ''}{x.truncated ? ` · обрезан ${x.truncated}` : ''}
+                  {x.avgMs ? ` · ${x.avgMs} мс` : ''}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      {stopsTotal > 0 && (
+        <p className="text-xs text-[var(--text-muted)]" data-testid="aicost-stops">Как заканчиваются ходы: {stops.map(([k, n]) => `${AICOST_STOP_RU[k] || k} — ${n}`).join(' · ')}</p>
+      )}
+      {pfx.length > 0 && (
+        <div className="space-y-1" data-testid="aicost-prefix">
+          <div className="text-xs font-medium">Стабильность начала запроса (от неё зависит кэш)</div>
+          {pfx.map((p, i) => (
+            <div key={i} className="text-xs text-[var(--text-muted)]">
+              <span className="font-mono">{p.func}</span> · {p.turns} ходов · менялось {p.changes} раз
+              {p.changes ? ` (промпт ${p.sysChanges}, инструменты ${p.toolsChanges})` : ''}
+              {p.cachePctSame != null ? ` · кэш без смены ${p.cachePctSame}%` : ''}{p.cachePctChanged != null ? `, со сменой ${p.cachePctChanged}%` : ''}
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" onClick={download} disabled={busy} data-testid="aicost-export"
+          className="px-3 py-1.5 rounded-xl border border-[var(--border)] text-sm disabled:opacity-40">{busy ? 'Готовлю файл…' : 'Скачать выгрузку для разбора'}</button>
+        <a href={`/api/aicost/export?days=${days}`} className="text-xs underline text-[var(--text-muted)]" data-testid="aicost-export-link">прямая ссылка</a>
+        {(d.file || {}).exists && <span className="text-[11px] text-[var(--text-subtle)]">журнал: {aiFmtNum(Math.round(d.file.bytes / 1024))} КБ</span>}
+      </div>
+      {msg && <p className="text-xs text-[var(--text-muted)]" data-testid="aicost-export-msg">{msg}</p>}
+      <p className="text-[11px] text-[var(--text-subtle)]">В файле только имена инструментов, числа, хэши и категории ошибок за {days} дн.: без текстов запросов и ответов, аргументов, ключей и медицинских данных. Описание полей — внутри файла.</p>
     </div>
   );
 }
@@ -9756,6 +9843,7 @@ function AiCostAnalysisBody({ data, setData }) {
             <p className="text-xs text-[var(--text-muted)]">Ходов: {q.turns} · не завершено: {q.notFinished} · ошибок инструментов: {q.toolErrors} · эскалаций: {q.escalated} · повторов вопроса: {q.repeats} · шагов на ход: {q.avgSteps}</p>
             {a.notMeasured.map((m, i) => <p key={i} className="text-[11px] text-[var(--text-subtle)]">· {m}</p>)}
           </div>
+          <div className="pt-1 border-t border-[var(--border)]"><AiCostDiag a={a} days={effDays} /></div>
           <div className="pt-1 border-t border-[var(--border)]">
             <AiCostComment body={periodCmt} estimate={info.comment.estimateUsd} label={`Как исправить (ИИ) — период ${effDays} дн.`} hasKey={info.comment.hasKey}
               sendTextOn={false} busy={periodBusy} onAsk={async () => { setPeriodBusy(true); setPeriodCmt(await ask({ days: effDays })); setPeriodBusy(false); load(days); }} />
@@ -9973,9 +10061,55 @@ function AiCostBlocks({ data, setData, settings, presets, assignments }) {
         <AiSwitchRow testid="ai-turnlog-switch" title="Журнал ходов (14 дней)"
           desc="Хранит текст сообщения и вызванные инструменты, чтобы проверять подбор групп. Не входит в резервную копию."
           on={cfg.turnLog !== false} onChange={v => save({ turnLog: v })} />
+        <div>
+          <label>Срок жизни кэша OpenAI</label>
+          <select value={cfg.cacheRetention || ''} onChange={e => save({ cacheRetention: e.target.value })} data-testid="ai-cache-retention">
+            <option value="">По умолчанию API (обычно 5–10 минут без запросов)</option>
+            <option value="in_memory">Короткий (в памяти)</option>
+            <option value="24h">Расширенный, до 24 часов</option>
+          </select>
+          <p className="text-[11px] text-[var(--text-subtle)] mt-1">Если запросы идут реже, чем раз в 10 минут, обычный кэш успевает остыть. Расширенный поддерживают не все модели: если API откажет, запрос уйдёт без этого параметра. Эффект смотрите в «Анализ использования нейросетей» → доля кэша.</p>
+        </div>
+      </AssistantBlock>
+
+      <AssistantBlock id="ai-loop" title="Защита от повторов и размер ответов"
+        subtitle="Чтобы не платить за пустые шаги: повторные ошибки, лимит шагов, огромные результаты инструментов">
+        <AiLoopSettings cfg={cfg} defaults={defaults} save={save} />
       </AssistantBlock>
 
       <AiUsageBlock />
+    </>
+  );
+}
+
+const AI_LOOP_DEFAULTS = { maxSteps: 8, sameCallRetries: 0, errorStop: 4, resultMaxChars: 30000, dedupeReads: true, validateArgs: true, finalAnswerOnLimit: true };
+
+function AiLoopSettings({ cfg, defaults, save }) {
+  const loop = { ...AI_LOOP_DEFAULTS, ...((defaults && defaults.loop) || {}), ...(cfg.loop || {}) };
+  const set = (patch) => save({ loop: { ...loop, ...patch } });
+  const num = (k, label, hint, min, max) => (
+    <div>
+      <label>{label}</label>
+      <input type="number" min={min} max={max} value={loop[k]} data-testid={`ai-loop-${k}`}
+        onChange={e => { const v = parseInt(e.target.value, 10); if (!Number.isNaN(v)) set({ [k]: Math.max(min, Math.min(max, v)) }); }} />
+      <p className="text-[11px] text-[var(--text-subtle)] mt-1">{hint}</p>
+    </div>
+  );
+  return (
+    <>
+      {num('maxSteps', 'Шагов на запрос в чате', 'Сколько раз ассистент может обратиться к инструментам за один ответ (по умолчанию 8; плановые и учебные задания имеют свои лимиты). После лимита идёт ещё один шаг без инструментов — отчёт о сделанном.', 2, 40)}
+      {num('sameCallRetries', 'Повторов одного неудачного вызова', 'Тот же вызов с теми же аргументами после ошибки по умолчанию не повторяется (0). Сбои связи и таймауты получают на один повтор больше.', 0, 5)}
+      {num('errorStop', 'Остановка после ошибок подряд', 'После стольких неудачных вызовов подряд инструменты отключаются и ассистент объясняет, что не получилось.', 2, 20)}
+      {num('resultMaxChars', 'Максимальный размер результата инструмента, знаков', 'Очень длинные результаты обрезаются с пометкой, чтобы не оплачивать их на каждом шаге. Файлы и вложения не обрезаются. 0 — не ограничивать.', 0, 500000)}
+      <AiSwitchRow title="Пропускать повторное чтение" testid="ai-loop-dedupe"
+        desc="Если ассистент снова просит те же данные (get_data, погода, календарь), а с тех пор ничего не менялось, ему отвечают «данные уже у тебя выше»."
+        on={loop.dedupeReads} onChange={v => set({ dedupeReads: v })} />
+      <AiSwitchRow title="Проверять аргументы по схеме" testid="ai-loop-validate"
+        desc="Недостающие обязательные поля и значения не из списка возвращаются с подсказкой, что допустимо, без запуска инструмента."
+        on={loop.validateArgs} onChange={v => set({ validateArgs: v })} />
+      <AiSwitchRow title="Ответ при исчерпании лимита" testid="ai-loop-final"
+        desc="Когда шаги кончились, ассистент одним сообщением рассказывает, что сделано и что осталось, вместо «не уложился»."
+        on={loop.finalAnswerOnLimit} onChange={v => set({ finalAnswerOnLimit: v })} />
     </>
   );
 }

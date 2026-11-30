@@ -26,6 +26,7 @@ jarvis_mail.json
 jarvis_mail/
 jarvis_plan_tasks.json
 jarvis_ai_usage.jsonl
+jarvis_ai_diag.jsonl
 jarvis_ai_turns.jsonl
 jarvis_ai_review.json
 jarvis_newspaper_cache.json
