@@ -20,6 +20,7 @@ if "pyaes" not in sys.modules:
     except ImportError:
         sys.modules["pyaes"] = types.ModuleType("pyaes")
 
+import access_testing  # noqa: E402
 import jarvis        # noqa: E402
 import health_skill  # noqa: E402
 import plan_skill    # noqa: E402
@@ -91,6 +92,7 @@ def img(tag: bytes):
 
 class HealthFlowTest(unittest.TestCase):
     def setUp(self):
+        access_testing.patch_roles(self)
         for p in (jarvis.APP_DATA_FILE, health_skill.store_path(), plan_skill.store_path()):
             if p.exists():
                 p.unlink()

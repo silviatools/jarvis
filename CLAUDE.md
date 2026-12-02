@@ -58,6 +58,18 @@
  больше не ссылается ни задача, ни учебное задание. Тесты — `test_task_files.py`.
 - `tg_bot.py` — возможности бота: форматирование (HTML Telegram), чеклисты, файлы, опросы, картинки, расшифровка
   голосовых, память диалога (TTL 10 мин, название диалога под ответом), входящие вложения.
+- `tg_access.py` — кто может общаться с ботом/ассистентом (навык `bot_users`, risk write, включён по умолчанию; Настройки → Телеграм и Ассистент → «Кто может общаться с Джарвисом», `TgAccessCard`).
+ Роли: `owner` (определяется как раньше — аккаунт Telethon, `tg_user.is_owner_chat`; без Telethon — вручную с сайта `POST /api/tg/access/owner`; владельца нельзя добавить/убрать/понизить),
+ `full` (как владелец, кроме настроек/личных аккаунтов TG и MAX/плановых задач/опасных удалений и отмен), `limited` (по умолчанию для добавленных: разговор без инструментов и без данных владельца), `None` (чужой).
+ Роль чата — `jarvis._chat_role(chat_id)`; обслуживаются только личные чаты (группы/каналы — нет). Проверка на каждом входе в `updates_loop` (`_incoming_role`, `_callback_allowed`):
+ сообщения, голос, файлы, альбомы, опросы, callback-кнопки; чужому — один вежливый отказ раз в `refuseCooldownMin`, лимит на пользователя (`userHourlyLimit`) и общий лимит (`tg_access.hit`), без утечки данных.
+ Владельцу — запрос с кнопками `acc:<allow|full|deny>:<uid>` (`notifyOwner`, можно выключить); список последних обращавшихся (без текстов). Жёсткий фильтр инструментов — `execute_assistant_tool`
+ (`tg_access.tool_allowed`, список `_owner_only_tools()` + `_ACCESS_DENY_EXTRA`) и `_assistant_tool_list` / `build_assistant_system_prompt` по роли текущего хода (`_turn_role`).
+ **Новый инструмент, читающий/меняющий личные данные владельца, — ВСЕГДА добавлять в `_owner_only_tools` (если не для гостей) или `_ACCESS_DENY_EXTRA` (если опасный, но доступен `full`).**
+ Контекст, память, архив `tg_history`, якоря (`restore_anchor` проверяет `chat`), подтверждения и подписи цены раздельны по chat_id; цена показывается только владельцу (`showCost` — допущенным).
+ Расход ИИ: `ai_usage.open_turn(uid, acc)`, поля `uid`/`acc` в журнале (числа, без текстов), `ai_usage.summary(by="user")`. Инструменты `bot_users_list/add/remove/set_mode` (группа `bot_users`, только владелец,
+ запись с `confirmed`, из чужого чата и плановых задач недоступны); API `/api/tg/access[/…]`, `/api/botusers/{tools,tool}`; голос в браузере — `BOTUSERS_AGENT_TOOLS`.
+ Файл `DATA_DIR/jarvis_tg_access.json` (600, в бэкапе и `.gitignore`). Тесты — `test_tg_access.py`; для остальных тестов чата роль задаёт `access_testing.patch_roles`; UI — `tests/ui_tg_access.py` (Playwright).
 - `widget_skill.py` — навык `telegram_widgets` (по умолчанию включён): `tg_send_widget` отправляет
   самодостаточный HTML/CSS/JS через Bot API `sendWidget` в текущий личный чат. Выбор по просьбе или
   самостоятельно; группа `widgets` всегда доступна, чтобы формат не зависел от темы запроса.

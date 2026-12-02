@@ -17,6 +17,7 @@ if "pyaes" not in sys.modules:
         sys.modules["pyaes"] = types.ModuleType("pyaes")
 
 import ai_usage      # noqa: E402
+import access_testing  # noqa: E402
 import jarvis        # noqa: E402
 import tool_groups   # noqa: E402
 
@@ -543,6 +544,7 @@ class DialogCostTest(Base):
 
     def setUp(self):
         super().setUp()
+        access_testing.patch_roles(self, "owner")
         self.texts = []
         self.app = make_app()
         bot = jarvis.tg_bot

@@ -337,9 +337,11 @@ def format_usd(usd) -> str:
 # Сумма известных цен одного запроса пользователя (все вызовы модели этого хода, включая инструменты,
 # продолжения и название диалога). Копится в памяти из тех же usd, что пишутся в журнал.
 class _TurnCost:
-    __slots__ = ("usd", "priced", "lock", "id")
+    __slots__ = ("usd", "priced", "lock", "id", "uid", "acc")
 
-    def __init__(self):
+    def __init__(self, uid=None, acc=""):
+        self.uid = uid
+        self.acc = acc
         self.usd = 0.0
         self.priced = False
         self.lock = threading.Lock()
@@ -356,9 +358,22 @@ class _TurnCost:
 _turn_cost = contextvars.ContextVar("jarvis_ai_turn_cost", default=None)
 
 
-def open_turn():
-    """Начать копиться стоимость хода. Вернуть токен для close_turn. Потоку названия диалога нужен copy_context."""
-    return _turn_cost.set(_TurnCost())
+def open_turn(uid=None, acc: str = ""):
+    """Начать копиться стоимость хода. Вернуть токен для close_turn. Потоку названия диалога нужен copy_context.
+    uid — числовой id пользователя Telegram (не владельца), acc — режим доступа: только число и метка, без текстов."""
+    try:
+        uid = int(uid) if uid is not None else None
+    except (TypeError, ValueError):
+        uid = None
+    return _turn_cost.set(_TurnCost(uid, str(acc or "")[:12]))
+
+
+def current_user() -> dict:
+    """{uid, acc} открытого хода — для строк журнала. Пусто — ход владельца или системный."""
+    bucket = _turn_cost.get()
+    if bucket is None or bucket.uid is None:
+        return {}
+    return {"uid": bucket.uid, "acc": bucket.acc}
 
 
 def current_turn_id() -> str:
@@ -483,6 +498,7 @@ def record_call(*, provider: str, model: str, role: str = "", func: str = "", ef
             row["write"] = int(u["write"])
     except (TypeError, ValueError):
         pass
+    row.update(current_user())
     row.update(extra)
     _append(usage_path(), row, USAGE_KEEP_DAYS)
     _note_turn(priced)
@@ -508,6 +524,7 @@ def record_turn(*, func: str, role: str, model: str, steps: int = 0, ok: bool = 
         row["repeat"] = True
     if selfreview:
         row["self"] = True
+    row.update(current_user())
     try:
         v = round(float(usd), 6) if usd else 0.0
     except (TypeError, ValueError):
@@ -553,6 +570,8 @@ def summary(days: int = 7, by: str = "day") -> dict:
     def key(r):
         if by == "day":
             return _msk_day(r.get("ts", 0))
+        if by == "user":
+            return "id " + str(r["uid"]) if r.get("uid") is not None else "владелец и система"
         return str(r.get({"model": "model", "func": "func", "role": "role"}.get(by, "model")) or "—")
 
     groups = {}

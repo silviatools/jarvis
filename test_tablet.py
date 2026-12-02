@@ -187,6 +187,7 @@ if "pyaes" not in sys.modules:
     except ImportError:
         sys.modules["pyaes"] = types.ModuleType("pyaes")
 
+import access_testing  # noqa: E402
 import jarvis  # noqa: E402
 import tablet_stt  # noqa: E402
 
@@ -736,6 +737,7 @@ class TabletUnitTest(unittest.TestCase):
 
 class TabletAssistantTest(unittest.TestCase):
     def setUp(self):
+        access_testing.patch_roles(self)
         p = jarvis.tablet_tokens_path()
         if p.exists():
             p.unlink()

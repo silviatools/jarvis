@@ -1150,7 +1150,7 @@ def remember_anchor(chat_id, message_ids, title: str, user_text: str, assistant_
     with _anchor_lock:
         st = _anchors_load()
         for mid in message_ids:
-            st[f"{chat_id}:{mid}"] = {"title": title, "user": user_text, "assistant": assistant_text, "created": time.time()}
+            st[f"{chat_id}:{mid}"] = {"chat": str(chat_id), "title": title, "user": user_text, "assistant": assistant_text, "created": time.time()}
         if len(st) > MAX_ANCHORS:
             for k in sorted(st, key=lambda k: st[k].get("created", 0))[:len(st) - MAX_ANCHORS]:
                 del st[k]
@@ -1187,8 +1187,8 @@ def restore_anchor(chat_id, message_id) -> bool:
     """Ответ пользователя на сообщение бота: если у него есть якорь — вернуть контекст этого отчёта."""
     with _anchor_lock:
         a = _anchors_load().get(f"{chat_id}:{message_id}")
-    if not a:
-        return False
+    if not a or str(a.get("chat", chat_id)) != str(chat_id):
+        return False             # якорь принадлежит чату, где он создан: чужой его не поднимет
     d = current_dialog(chat_id)
     if d and d.get("title") == a["title"]:
         with _convo_guard:

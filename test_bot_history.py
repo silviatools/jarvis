@@ -10,6 +10,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import access_testing
 import jarvis
 import tg_bot as bot
 import tg_history as archive
@@ -18,6 +19,7 @@ import tool_groups
 
 class HistoryTest(unittest.TestCase):
     def setUp(self):
+        access_testing.patch_roles(self)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.app = {"telegramSkills": {}}

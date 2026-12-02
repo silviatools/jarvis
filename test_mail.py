@@ -17,6 +17,7 @@ _TMP = tempfile.TemporaryDirectory()
 os.environ["DATA_DIR"] = _TMP.name
 
 import file_tools   # noqa: E402
+import access_testing  # noqa: E402
 import jarvis       # noqa: E402
 import mail_skill   # noqa: E402
 import tg_bot       # noqa: E402
@@ -406,6 +407,7 @@ class SyncSearchTest(Base):
 class JarvisIntegrationTest(Base):
     def setUp(self):
         super().setUp()
+        access_testing.patch_roles(self)
         self.acc_id = self.add()
         mail_skill.sync_account(mail_skill._find_account(self.acc_id))
         self.app = {"settings": {"notifyRouting": {"111": ["mail:" + self.acc_id], "222": ["chores"]}}, "telegramSkills": {}}

@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import access_testing
 import jarvis
 import tg_bot
 import tg_history
@@ -20,6 +21,7 @@ ARGS = {"html": HTML, "caption": "Счётчик: нажмите +"}
 
 class WidgetsTest(unittest.TestCase):
     def setUp(self):
+        access_testing.patch_roles(self)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.app = {"telegramSkills": {}}

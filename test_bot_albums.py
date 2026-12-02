@@ -3,6 +3,7 @@ import base64
 import unittest
 from unittest.mock import Mock, patch
 
+import access_testing
 import jarvis
 import tg_bot as bot
 
@@ -11,6 +12,9 @@ JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 16
 
 
 class AlbumTests(unittest.TestCase):
+    def setUp(self):
+        access_testing.patch_roles(self)
+
     def test_buffer_orders_deduplicates_and_waits_across_batches(self):
         done = Mock()
         buffer = bot.MessageBatchBuffer(done)
@@ -104,6 +108,9 @@ class AlbumTests(unittest.TestCase):
 
 
 class DownloadTests(unittest.TestCase):
+    def setUp(self):
+        access_testing.patch_roles(self)
+
     def test_temporary_failure_retries_get_file_and_download(self):
         with patch.object(bot, "api", return_value={"file_path": "photos/a.jpg"}) as api, \
              patch.object(bot.requests, "get", side_effect=[OSError("timeout"), Mock(ok=True, content=b"image")]), \
@@ -501,6 +508,9 @@ class DownloadTests(unittest.TestCase):
 
 
 class MessageBatchIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        access_testing.patch_roles(self)
+
     def run_batches(self, batches):
         buffer = bot.MessageBatchBuffer(jarvis._dispatch_user_message)
         responses = [Mock(ok=True, json=Mock(return_value={"result": [
@@ -529,7 +539,7 @@ class MessageBatchIntegrationTests(unittest.TestCase):
         return assistant.call_args
 
     def message(self, mid, **kwargs):
-        return {"message_id": mid, "chat": {"id": 1}, "from": {"id": 10}, "date": 100, **kwargs}
+        return {"message_id": mid, "chat": {"id": 1, "type": "private"}, "from": {"id": 1}, "date": 100, **kwargs}
 
     def test_separate_text_messages_across_polls_form_one_request(self):
         call = self.run_batches([

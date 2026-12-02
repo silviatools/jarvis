@@ -24,6 +24,7 @@ if "pyaes" not in sys.modules:
 
 import ai_usage      # noqa: E402
 import cost_review   # noqa: E402
+import access_testing  # noqa: E402
 import jarvis        # noqa: E402
 import tool_groups   # noqa: E402
 
@@ -460,6 +461,7 @@ class LiveBase(Base):
 
     def setUp(self):
         super().setUp()
+        access_testing.patch_roles(self, owners=(self.CHAT,))
         self._post = jarvis.requests.post
         self.sent, self.texts = [], []
         self.app = make_app()

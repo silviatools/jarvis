@@ -8337,6 +8337,7 @@ function AssistantSkillsCard({ data, setData, embedded }) {
     moodleToolsLoadedAt = 0;
     parkingToolsLoadedAt = 0;
     aicostToolsLoadedAt = 0;
+    botUsersToolsLoadedAt = 0;
   };
   const riskLabel = { read: 'чтение', create: 'создаёт файлы', write: 'действия с подтверждением', danger: 'опасно' };
   const riskCls = {
@@ -8588,6 +8589,194 @@ function MaxSettings() {
 // Пропущенная минута догоняется позже в тот же день.
 // Личный Telegram (аккаунт, не бот). Сессия живёт только на сервере
 // (DATA_DIR/jarvis_tg_user.json) — в данные приложения и в браузер не попадает.
+// Кто может общаться с Джарвисом в Telegram (tg_access.py): список допущенных, режимы доступа, запросы чужих.
+// Всё хранится на сервере (DATA_DIR/jarvis_tg_access.json), права проверяются там же на каждом сообщении и кнопке.
+function TgAccessCard() {
+  const [st, setSt] = React.useState(null);
+  const [busy, setBusy] = React.useState(false);
+  const [err, setErr] = React.useState('');
+  const [form, setForm] = React.useState({ id: '', name: '', mode: 'limited' });
+  const [ownerId, setOwnerId] = React.useState('');
+  const [refuse, setRefuse] = React.useState(null);
+  const load = React.useCallback(() => {
+    fetch('/api/tg/access').then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(j => { setSt(j); setErr(''); })
+      .catch(e => setErr('Не удалось загрузить: ' + e.message));
+  }, []);
+  React.useEffect(load, [load]);
+  const post = async (op, body) => {
+    setBusy(true); setErr('');
+    try {
+      const r = await fetch('/api/tg/access/' + op, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+      const j = await r.json();
+      if (j.state) setSt(j.state); else load();
+      if (j.ok === false || j.error) setErr(j.error || 'Ошибка');
+      return j;
+    } catch (e) { setErr('Сервер не ответил: ' + e.message); return null; }
+    finally { setBusy(false); }
+  };
+  const fmtTs = (t) => (t ? new Date(t * 1000).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—');
+  const who = (u) => (u.name || 'без имени') + (u.username ? ' @' + u.username : '');
+  const card = 'bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-4 sm:p-5';
+  const input = 'bg-[var(--bg)] border border-[var(--border)] rounded-lg px-3 py-2 text-sm';
+  const s = st && st.settings ? st.settings : null;
+  const setSetting = (patch) => post('settings', { settings: patch });
+  const users = st ? st.users : [];
+  const recent = st ? st.recent : [];
+  const known = st ? st.known.filter(k => !users.some(u => u.id === k.id)) : [];
+  return (
+    <div className={card} data-testid="tg-access-card">
+      <h3 className="font-display text-lg mb-1">Кто может общаться с Джарвисом</h3>
+      <p className="text-sm text-[var(--text-muted)] mb-3">
+        Бот отвечает только владельцу и тем, кого вы добавили. Остальным он вежливо отказывает, а вам приходит запрос с кнопками
+        «Разрешить / Отклонить». Новый пользователь получает <b>ограниченный</b> режим: обычный разговор без инструментов и без ваших данных.
+        <b> Полный доступ</b> даёт ему инструменты как у вас, кроме настроек, личных аккаунтов Telegram/MAX, плановых задач и опасных действий (удаление, отмена заказов).
+        Диалоги, память и архив у каждого свои. Работает только в личных чатах с ботом.
+      </p>
+      {!st && !err && <p className="text-sm text-[var(--text-subtle)]">Загружаю…</p>}
+      {err && <div className="text-sm text-red-600 mb-2" data-testid="tg-access-error">{err}</div>}
+      {st && (
+        <div className="space-y-5">
+          <div className="text-sm" data-testid="tg-access-owner">
+            {st.owner.id ? (
+              <span>Владелец (админ): <b>id {st.owner.id}</b>
+                <span className="text-[var(--text-subtle)]"> · {st.owner.source === 'telethon' ? 'аккаунт из «Личный Telegram»' : 'назначен вручную'} · убрать нельзя</span></span>
+            ) : (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-amber-900">
+                Владелец не определён — пока бот отказывает всем, включая вас. Подключите личный Telegram выше или укажите свой Telegram id:
+                <div className="flex flex-wrap gap-2 mt-2">
+                  <input className={input + ' w-44'} inputMode="numeric" placeholder="ваш id" value={ownerId} onChange={e => setOwnerId(e.target.value)} data-testid="tg-access-owner-input" />
+                  <button className="btn-primary text-sm px-3 py-2" disabled={busy || !ownerId} onClick={() => post('owner', { id: ownerId })}>Назначить владельцем</button>
+                  {st.known.map(k => (
+                    <button key={k.id} className="btn-secondary text-sm px-3 py-2" disabled={busy} onClick={() => post('owner', { id: k.id })}>Это я: {k.name || k.id}</button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div>
+            <h4 className="text-sm font-medium mb-2">Допущенные ({users.length})</h4>
+            {users.length === 0 && <p className="text-sm text-[var(--text-subtle)]" data-testid="tg-access-empty">Пока никого: общаться с Джарвисом можете только вы.</p>}
+            <div className="divide-y divide-[var(--border)]">
+              {users.map(u => (
+                <div key={u.id} className="py-2.5 flex flex-wrap items-center gap-3" data-testid={`tg-access-user-${u.id}`}>
+                  <div className="flex-1 min-w-[10rem]">
+                    <div className="text-sm font-medium">{who(u)}</div>
+                    <div className="text-[11px] text-[var(--text-subtle)]">id {u.id} · добавлен {fmtTs(u.addedAt)} · писал {fmtTs(u.lastSeen)}</div>
+                  </div>
+                  <span className={`text-[10px] px-2 py-0.5 rounded-full ${u.mode === 'full' ? 'bg-amber-100 text-amber-800' : 'bg-[var(--bg)] text-[var(--text-subtle)]'}`}>
+                    {u.mode === 'full' ? 'полный доступ' : 'ограниченный'}
+                  </span>
+                  <label className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
+                    Полный доступ
+                    <button type="button" role="switch" aria-checked={u.mode === 'full'} aria-label={`Полный доступ: ${who(u)}`} disabled={busy}
+                      data-testid={`tg-access-full-${u.id}`}
+                      onClick={() => {
+                        if (u.mode !== 'full' && !confirm(`Дать «${who(u)}» полный доступ? Он сможет через бота читать и менять ваши данные приложения (кроме настроек и опасных действий).`)) return;
+                        post('mode', { id: u.id, mode: u.mode === 'full' ? 'limited' : 'full' });
+                      }}
+                      className={`relative w-12 h-7 rounded-full transition-colors flex-shrink-0 ${u.mode === 'full' ? 'bg-[var(--text)]' : 'bg-[var(--border)]'}`}>
+                      <span className={`absolute top-1 w-5 h-5 rounded-full bg-white transition-all ${u.mode === 'full' ? 'left-6' : 'left-1'}`} />
+                    </button>
+                  </label>
+                  <button className="btn-secondary text-xs px-3 py-1.5" disabled={busy} data-testid={`tg-access-remove-${u.id}`}
+                    onClick={() => confirm(`Убрать «${who(u)}»? Бот снова будет ему отказывать.`) && post('remove', { id: u.id })}>Убрать</button>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <h4 className="text-sm font-medium mb-2">Добавить вручную</h4>
+            <div className="flex flex-wrap gap-2 items-center">
+              <input className={input + ' w-40'} inputMode="numeric" placeholder="Telegram id" value={form.id} data-testid="tg-access-add-id"
+                onChange={e => setForm(f => ({ ...f, id: e.target.value }))} />
+              <input className={input + ' w-44'} placeholder="Имя (для списка)" value={form.name} data-testid="tg-access-add-name"
+                onChange={e => setForm(f => ({ ...f, name: e.target.value }))} />
+              <select className={input} value={form.mode} onChange={e => setForm(f => ({ ...f, mode: e.target.value }))} data-testid="tg-access-add-mode">
+                <option value="limited">ограниченный</option>
+                <option value="full">полный доступ</option>
+              </select>
+              <button className="btn-primary text-sm px-4 py-2" disabled={busy || !/^[0-9]+$/.test(form.id.trim())} data-testid="tg-access-add"
+                onClick={async () => { if (form.mode === 'full' && !confirm('Дать полный доступ?')) return; const j = await post('add', form); if (j && j.ok) setForm({ id: '', name: '', mode: 'limited' }); }}>Добавить</button>
+            </div>
+            <p className="text-[11px] text-[var(--text-subtle)] mt-1">
+              Id можно узнать так: человек пишет боту — он появится ниже в «Обращались без разрешения»; либо перешлите боту его сообщение и попросите ассистента добавить отправителя.
+            </p>
+            {known.length > 0 && (
+              <div className="flex flex-wrap gap-2 mt-2" data-testid="tg-access-known">
+                <span className="text-[11px] text-[var(--text-subtle)] self-center">Уже писали боту:</span>
+                {known.map(k => (
+                  <button key={k.id} className="btn-secondary text-xs px-2.5 py-1" disabled={busy} onClick={() => setForm(f => ({ ...f, id: String(k.id), name: k.name || '' }))}>{k.name || k.id}</button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <h4 className="text-sm font-medium">Обращались без разрешения ({recent.length})</h4>
+              {recent.length > 0 && <button className="text-xs underline text-[var(--text-subtle)]" disabled={busy} onClick={() => post('forget', {})}>Очистить список</button>}
+            </div>
+            {recent.length === 0 && <p className="text-sm text-[var(--text-subtle)]">Никто не писал.</p>}
+            <div className="divide-y divide-[var(--border)]" data-testid="tg-access-recent">
+              {recent.map(r => (
+                <div key={r.id} className="py-2.5 flex flex-wrap items-center gap-3" data-testid={`tg-access-recent-${r.id}`}>
+                  <div className="flex-1 min-w-[10rem]">
+                    <div className="text-sm font-medium">{who(r)}</div>
+                    <div className="text-[11px] text-[var(--text-subtle)]">id {r.id} · сообщений {r.count} · последнее {fmtTs(r.last)}</div>
+                  </div>
+                  <span className={`text-[10px] px-2 py-0.5 rounded-full ${r.status === 'denied' ? 'bg-red-100 text-red-700' : 'bg-sky-100 text-sky-800'}`}>
+                    {r.status === 'denied' ? 'отклонён, бот молчит' : 'ждёт решения'}
+                  </span>
+                  <button className="btn-primary text-xs px-3 py-1.5" disabled={busy} data-testid={`tg-access-allow-${r.id}`} onClick={() => post('decide', { id: r.id, allow: true })}>Разрешить</button>
+                  {r.status !== 'denied' && <button className="btn-secondary text-xs px-3 py-1.5" disabled={busy} data-testid={`tg-access-deny-${r.id}`} onClick={() => post('decide', { id: r.id, allow: false })}>Отклонить</button>}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {s && (
+            <div className="border-t border-[var(--border)] pt-4 space-y-3" data-testid="tg-access-settings">
+              <h4 className="text-sm font-medium">Настройки</h4>
+              <label className="flex items-center justify-between gap-3 text-sm">
+                <span>Присылать мне запрос с кнопками «Разрешить / Отклонить», когда пишет чужой
+                  <span className="block text-[11px] text-[var(--text-subtle)]">Выключено — бот всё равно вежливо отказывает, а обращения копятся в списке выше.</span></span>
+                <button type="button" role="switch" aria-checked={!!s.notifyOwner} aria-label="Уведомлять о новых обращениях" data-testid="tg-access-notify"
+                  disabled={busy} onClick={() => setSetting({ notifyOwner: !s.notifyOwner })}
+                  className={`relative w-12 h-7 rounded-full transition-colors flex-shrink-0 ${s.notifyOwner ? 'bg-[var(--text)]' : 'bg-[var(--border)]'}`}>
+                  <span className={`absolute top-1 w-5 h-5 rounded-full bg-white transition-all ${s.notifyOwner ? 'left-6' : 'left-1'}`} />
+                </button>
+              </label>
+              <label className="flex items-center justify-between gap-3 text-sm">
+                <span>Показывать допущенным цену ответа в подписи
+                  <span className="block text-[11px] text-[var(--text-subtle)]">По умолчанию цену видите только вы. Расход каждого пользователя пишется в журнал ИИ числом (Расход ИИ → по пользователям).</span></span>
+                <button type="button" role="switch" aria-checked={!!s.showCost} aria-label="Показывать цену допущенным" data-testid="tg-access-showcost"
+                  disabled={busy} onClick={() => setSetting({ showCost: !s.showCost })}
+                  className={`relative w-12 h-7 rounded-full transition-colors flex-shrink-0 ${s.showCost ? 'bg-[var(--text)]' : 'bg-[var(--border)]'}`}>
+                  <span className={`absolute top-1 w-5 h-5 rounded-full bg-white transition-all ${s.showCost ? 'left-6' : 'left-1'}`} />
+                </button>
+              </label>
+              <label className="flex items-center justify-between gap-3 text-sm">
+                <span>Лимит сообщений в час от допущенного (0 — без лимита)</span>
+                <input className={input + ' w-24'} type="number" min="0" max="1000" defaultValue={s.userHourlyLimit} data-testid="tg-access-limit"
+                  onBlur={e => Number(e.target.value) !== s.userHourlyLimit && setSetting({ userHourlyLimit: Number(e.target.value) })} />
+              </label>
+              <label className="block text-sm">
+                <span>Текст отказа (пусто — стандартный)</span>
+                <textarea className={input + ' w-full mt-1'} rows={2} maxLength={400} defaultValue={s.refuseText} data-testid="tg-access-refuse"
+                  placeholder="Здравствуйте! Я личный ассистент, и пока владелец не разрешил мне общаться с вами, ответить не могу…"
+                  onChange={e => setRefuse(e.target.value)} onBlur={() => refuse !== null && refuse !== s.refuseText && setSetting({ refuseText: refuse })} />
+              </label>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function TelegramSettings({ data, setData }) {
   const [st, setSt] = React.useState({ loading: true });
   const [busy, setBusy] = React.useState(false);
@@ -8812,6 +9001,8 @@ function TelegramSettings({ data, setData }) {
           )}
         </div>
       )}
+
+      <TgAccessCard />
 
       <AssistantSkillsCard data={data} setData={setData} />
     </div>
@@ -10354,6 +10545,11 @@ function VoiceAssistantSettings({ data, setData }) {
       <AiCostBlocks data={data} setData={setData} settings={settings} presets={presets} assignments={assignments} />
 
       <AiCostAnalysisBlock data={data} setData={setData} />
+
+      <AssistantBlock id="access" title="Кто может общаться с Джарвисом"
+        subtitle="Пользователи Telegram: список, режимы доступа, запросы чужих">
+        <TgAccessCard />
+      </AssistantBlock>
 
       <AssistantBlock id="skills" title="Навыки ассистента"
         subtitle="Что умеет Джарвис — каждый навык можно включить или выключить">
@@ -17923,6 +18119,21 @@ async function loadAiCostTools(force) {
   } catch (e) { AICOST_AGENT_TOOLS = []; AICOST_AGENT_PROMPT = ''; }
 }
 
+let BOTUSERS_AGENT_TOOLS = [];
+let BOTUSERS_AGENT_PROMPT = '';
+let botUsersToolsLoadedAt = 0;
+async function loadBotUsersTools(force) {
+  if (!force && Date.now() - botUsersToolsLoadedAt < 20000) return;
+  try {
+    const r = await fetch('/api/botusers/tools');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    BOTUSERS_AGENT_TOOLS = j.tools || [];
+    BOTUSERS_AGENT_PROMPT = j.prompt || '';
+    botUsersToolsLoadedAt = Date.now();
+  } catch (e) { BOTUSERS_AGENT_TOOLS = []; BOTUSERS_AGENT_PROMPT = ''; }
+}
+
 let ROUTE_AGENT_TOOLS = [];
 let ROUTE_AGENT_PROMPT = '';
 let routeToolsLoadedAt = 0;
@@ -18009,7 +18220,7 @@ ${writeList}
 
 9. study_schedule(from?, to?) — расписание пар пользователя в университете (РЭУ, сайт rasp.rea.ru). Вопросы про пары, учёбу, универ, аудиторию, во сколько занятия — сначала этот инструмент. Пары автоматически дублируются в Apple Календарь «Учеба» — сам их туда не добавляй. «Подключи на пару сейчас» — study_join, не browse_start.
 
-${TG_AGENT_PROMPT}${MAX_AGENT_PROMPT}${MARKET_AGENT_PROMPT}${WATCH_AGENT_PROMPT}${MAIL_AGENT_PROMPT}${PLAN_AGENT_PROMPT}${ROUTE_AGENT_PROMPT}${MOODLE_AGENT_PROMPT}${BROWSE_AGENT_PROMPT}${STUDY_JOURNAL_PROMPT}${NOTES_AGENT_PROMPT}${PARKING_AGENT_PROMPT}${AICOST_AGENT_PROMPT}ПОДТВЕРЖДЕНИЕ: удаление (delete_record, kanban_delete_task), любая запись в финансовые разделы (помечены выше «финансовое») и любая запись в Apple Календарь/Напоминания требуют явного согласия пользователя. Если в инструменте нет confirmed:true — вызов ничего не сделает и вернёт needs_confirmation. Когда это произошло: опиши пользователю простыми словами, что именно собираешься сделать, и спроси подтверждение как ФИНАЛЬНЫЙ текстовый ответ (не вызывай инструмент повторно в этом же ответе). Только когда пользователь подтвердит СЛЕДУЮЩИМ сообщением («да», «подтверждаю» и т.п.) — вызови тот же инструмент ещё раз с confirmed:true. Для события календаря в тексте подтверждения обязательно название календаря из message; если buttons:true — вопрос с кнопками уже в чате, не дублируй. needs_choice значит календарь не выбран: выбери лучший из calendars и повтори вызов, пользователю пока не пиши. needs_clarification — задай вопрос из message и остановись, событие не создано.
+${TG_AGENT_PROMPT}${MAX_AGENT_PROMPT}${MARKET_AGENT_PROMPT}${WATCH_AGENT_PROMPT}${MAIL_AGENT_PROMPT}${PLAN_AGENT_PROMPT}${ROUTE_AGENT_PROMPT}${MOODLE_AGENT_PROMPT}${BROWSE_AGENT_PROMPT}${STUDY_JOURNAL_PROMPT}${NOTES_AGENT_PROMPT}${PARKING_AGENT_PROMPT}${AICOST_AGENT_PROMPT}${BOTUSERS_AGENT_PROMPT}ПОДТВЕРЖДЕНИЕ: удаление (delete_record, kanban_delete_task), любая запись в финансовые разделы (помечены выше «финансовое») и любая запись в Apple Календарь/Напоминания требуют явного согласия пользователя. Если в инструменте нет confirmed:true — вызов ничего не сделает и вернёт needs_confirmation. Когда это произошло: опиши пользователю простыми словами, что именно собираешься сделать, и спроси подтверждение как ФИНАЛЬНЫЙ текстовый ответ (не вызывай инструмент повторно в этом же ответе). Только когда пользователь подтвердит СЛЕДУЮЩИМ сообщением («да», «подтверждаю» и т.п.) — вызови тот же инструмент ещё раз с confirmed:true. Для события календаря в тексте подтверждения обязательно название календаря из message; если buttons:true — вопрос с кнопками уже в чате, не дублируй. needs_choice значит календарь не выбран: выбери лучший из calendars и повтори вызов, пользователю пока не пиши. needs_clarification — задай вопрос из message и остановись, событие не создано.
 
 Правила:
 - Сначала вызови нужные инструменты, потом дай один короткий финальный ответ обычным текстом — без JSON и разметки.
@@ -18190,6 +18401,17 @@ async function executeVoiceTool(name, input, nav, data) {
       return noop(await res.json());
     } catch (e) {
       return noop({ error: 'Сервер не ответил по кабинету: ' + e.message });
+    }
+  }
+  if (name.startsWith('bot_users_')) {
+    try {
+      const res = await fetch('/api/botusers/tool', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, input }),
+      });
+      return noop(await res.json());
+    } catch (e) {
+      return noop({ error: 'Сервер не ответил по доступу бота: ' + e.message });
     }
   }
   if (name.startsWith('ai_cost_')) {
@@ -18448,6 +18670,7 @@ async function runVoiceAgentClaude(convo, apiKey, model, data, nav, maxSteps) {
   await loadNotesTools();
   await loadParkingTools();
   await loadAiCostTools();
+  await loadBotUsersTools();
   const system = buildVoiceAgentSystemPrompt(data, lastVoiceUserText(convo));
   let pendingConfirmation = false;
   for (let step = 0; step < maxSteps; step++) {
@@ -18459,7 +18682,7 @@ async function runVoiceAgentClaude(convo, apiKey, model, data, nav, maxSteps) {
         'anthropic-version': '2023-06-01',
         'anthropic-dangerous-direct-browser-access': 'true',
       },
-      body: JSON.stringify({ model, max_tokens: 800, system, messages: convo, tools: [...VOICE_AGENT_TOOLS, ...TG_AGENT_TOOLS, ...MAX_AGENT_TOOLS, ...MARKET_AGENT_TOOLS, ...WATCH_AGENT_TOOLS, ...MAIL_AGENT_TOOLS, ...PLAN_AGENT_TOOLS, ...ROUTE_AGENT_TOOLS, ...MOODLE_AGENT_TOOLS, ...BROWSE_AGENT_TOOLS, ...STUDY_JOURNAL_TOOLS, ...NOTES_AGENT_TOOLS, ...PARKING_AGENT_TOOLS, ...AICOST_AGENT_TOOLS] }),
+      body: JSON.stringify({ model, max_tokens: 800, system, messages: convo, tools: [...VOICE_AGENT_TOOLS, ...TG_AGENT_TOOLS, ...MAX_AGENT_TOOLS, ...MARKET_AGENT_TOOLS, ...WATCH_AGENT_TOOLS, ...MAIL_AGENT_TOOLS, ...PLAN_AGENT_TOOLS, ...ROUTE_AGENT_TOOLS, ...MOODLE_AGENT_TOOLS, ...BROWSE_AGENT_TOOLS, ...STUDY_JOURNAL_TOOLS, ...NOTES_AGENT_TOOLS, ...PARKING_AGENT_TOOLS, ...AICOST_AGENT_TOOLS, ...BOTUSERS_AGENT_TOOLS] }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
@@ -18598,8 +18821,9 @@ async function runVoiceAgentOpenAI(convo, apiKey, model, data, nav, maxSteps, ef
   await loadNotesTools();
   await loadParkingTools();
   await loadAiCostTools();
+  await loadBotUsersTools();
   const system = buildVoiceAgentSystemPrompt(data, lastVoiceUserText(convo));
-  const tools = [...VOICE_AGENT_TOOLS, ...TG_AGENT_TOOLS, ...MAX_AGENT_TOOLS, ...MARKET_AGENT_TOOLS, ...WATCH_AGENT_TOOLS, ...MAIL_AGENT_TOOLS, ...PLAN_AGENT_TOOLS, ...ROUTE_AGENT_TOOLS, ...MOODLE_AGENT_TOOLS, ...BROWSE_AGENT_TOOLS, ...STUDY_JOURNAL_TOOLS, ...NOTES_AGENT_TOOLS, ...PARKING_AGENT_TOOLS, ...AICOST_AGENT_TOOLS].map(t => ({
+  const tools = [...VOICE_AGENT_TOOLS, ...TG_AGENT_TOOLS, ...MAX_AGENT_TOOLS, ...MARKET_AGENT_TOOLS, ...WATCH_AGENT_TOOLS, ...MAIL_AGENT_TOOLS, ...PLAN_AGENT_TOOLS, ...ROUTE_AGENT_TOOLS, ...MOODLE_AGENT_TOOLS, ...BROWSE_AGENT_TOOLS, ...STUDY_JOURNAL_TOOLS, ...NOTES_AGENT_TOOLS, ...PARKING_AGENT_TOOLS, ...AICOST_AGENT_TOOLS, ...BOTUSERS_AGENT_TOOLS].map(t => ({
     type: 'function',
     function: { name: t.name, description: t.description, parameters: t.input_schema },
   }));
