@@ -6427,7 +6427,7 @@ function MarketplacePcSettings({ pc, onRefresh }) {
     <p className="text-sm text-[var(--text-muted)]">Покупки, доставки и просмотр сайтов через ваш Chrome. Прокси не нужен. ПК и Chrome должны работать; повторный вход выполняется на ПК.</p>
     <ol className="list-decimal pl-5 space-y-1 text-sm text-[var(--text-muted)]">
       <li>Создайте отдельный профиль Chrome «Джарвис» на Windows 10 и войдите в WB и Ozon.</li>
-      <li><a className="underline" href="/api/market/pc/download" data-testid="download-pc-extension">Скачайте расширение 0.5.1</a>, распакуйте ZIP. В chrome://extensions включите режим разработчика и загрузите распакованную папку. Если расширение уже стоит, распакуйте поверх прежней папки и нажмите «Обновить».</li>
+      <li><a className="underline" href="/api/market/pc/download" data-testid="download-pc-extension">Скачайте расширение 0.6.0</a>, распакуйте ZIP. В chrome://extensions включите режим разработчика и загрузите распакованную папку. Если расширение уже стоит, распакуйте поверх прежней папки и нажмите «Обновить».</li>
       <li>Создайте ключ ниже. В расширении укажите адрес {window.location.origin} и ключ, затем нажмите «Подключить».</li>
     </ol>
     <div className="flex flex-wrap gap-2">
@@ -8053,6 +8053,104 @@ function AssistantBlock({ id, title, subtitle, badge, children }) {
       )}
     </section>
   );
+}
+
+// Навык «Сайты на моём ПК» (browse_skill.py): настройки в data.browseSettings, список заданий и вкладок с сервера.
+const BROWSE_DEFAULTS = { maxActions: 200, defaultActions: 50, maxCostUsd: 1, dayCostUsd: 5, maxContinues: 3, maxTabs: 3, maxParallel: 2,
+  background: true, sendShots: true, viewOthers: false, bgFallback: true };
+const BROWSE_NUMBERS = [
+  ['maxActions', 'Максимум действий на задание', 'Выше этого числа ассистент не поднимет лимит, даже если попросить', 1, 10, 1000],
+  ['defaultActions', 'Действий по умолчанию', 'Если пользователь не просил дольше', 1, 5, 1000],
+  ['maxCostUsd', 'Потолок цены задания, $', '0 — без ограничения. Работает, если цена модели известна', 0.1, 0, 100],
+  ['dayCostUsd', 'Потолок цены за сутки, $', '0 — без ограничения. Все задания по сайтам вместе', 0.5, 0, 1000],
+  ['maxContinues', 'Сколько раз можно «продолжить»', 'Каждое продолжение — новые действия в той же вкладке', 1, 0, 10],
+  ['maxTabs', 'Максимум вкладок Джарвиса', 'Открытых одновременно', 1, 1, 8],
+  ['maxParallel', 'Заданий одновременно', 'Не больше числа вкладок', 1, 1, 8],
+];
+const BROWSE_SWITCHES = [
+  ['background', 'Открывать новую вкладку в фоне', 'Не перебивает лекцию или видео в вашей вкладке'],
+  ['sendShots', 'Отправлять скриншоты вкладок в Telegram', 'Картинкой владельцу в личный чат с ботом; на диск снимок не пишется'],
+  ['bgFallback', 'Кратко показывать фоновую вкладку Джарвиса, если Chrome не отдаёт снимок', 'Только вкладки, открытые Джарвисом; прежняя вкладка возвращается'],
+  ['viewOthers', 'Разрешить смотреть состояние и скриншот обычных вкладок', 'Только просмотр и только по явной просьбе; действий в чужих вкладках нет'],
+];
+
+function BrowseBlock({ data, setData }) {
+  const [info, setInfo] = React.useState(null);
+  const [error, setError] = React.useState('');
+  const [busy, setBusy] = React.useState('');
+  const [shot, setShot] = React.useState(null);
+  const on = (data.telegramSkills || {}).web_browse === true;
+  const cfg = { ...BROWSE_DEFAULTS, ...(data.browseSettings || {}) };
+  const load = React.useCallback(async () => {
+    try { setInfo(await (await fetch('/api/browse/status')).json()); setError(''); }
+    catch (e) { setError('Сервер не ответил: ' + e.message); }
+  }, []);
+  const update = (key, value) => setData(d => ({ ...d, browseSettings: { ...BROWSE_DEFAULTS, ...(d.browseSettings || {}), [key]: value, updatedAt: Date.now() } }));
+  const post = async (route, body) => {
+    setBusy(route + (body.id || body.tab || '')); setError('');
+    try {
+      const j = await (await fetch('/api/browse/' + route, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
+      if (j.ok === false) setError(j.error || 'Не получилось.');
+      await load();
+      return j;
+    } catch (e) { setError('Сервер не ответил: ' + e.message); }
+    finally { setBusy(''); }
+  };
+  const tabs = info?.tabs || [];
+  const active = info?.active || [];
+  const outdated = info?.connected && !info?.extension?.tabs;
+  return <AssistantBlock id="browse" title="Сайты на моём ПК"
+    subtitle="Вкладки Джарвиса в Chrome: лимиты, фоновое открытие, скриншоты"
+    badge={active.length > 0 ? <span className="text-xs">{active.length} идёт</span> : null}>
+    <BrowseLoader load={load} />
+    <div className="space-y-4" data-testid="browse-settings">
+      {!on && <p className="text-sm text-amber-700">Навык выключен. Включите «Сайты на моём ПК» в навыках ассистента (риск: опасно).</p>}
+      <p className="text-sm text-[var(--text-muted)]">{info?.connected ? 'ПК на связи' : 'ПК не на связи'}{info?.extension?.version ? ', расширение ' + info.extension.version : ''}
+        {outdated && <span className="text-amber-700"> — старое: вкладки и скриншоты недоступны. <a className="underline" href="/api/market/pc/download">Скачайте 0.6.0</a> и обновите папку расширения.</span>}
+        {info && <span> · сегодня потрачено ${info.cost_today_usd}</span>}</p>
+      {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+      <div className="grid sm:grid-cols-2 gap-3">
+        {BROWSE_NUMBERS.map(([key, title, hint, step, min, max]) => <label key={key} className="block text-sm" style={{ textTransform: 'none', letterSpacing: 'normal', fontWeight: 400, textAlign: 'left', color: 'var(--text)', fontSize: 14 }}>{title}
+          <input type="number" className="input w-full mt-1" step={step} min={min} max={max} value={cfg[key]} data-testid={'browse-' + key}
+            onChange={e => { const v = Number(e.target.value); if (Number.isFinite(v)) update(key, Math.max(min, Math.min(max, v))); }} />
+          <span className="block text-xs text-[var(--text-muted)] mt-1">{hint}</span></label>)}
+      </div>
+      <div className="space-y-2">
+        {BROWSE_SWITCHES.map(([key, title, hint]) => <label key={key} className="flex items-start gap-2 text-sm" style={{ textTransform: 'none', letterSpacing: 'normal', fontWeight: 400, textAlign: 'left', color: 'var(--text)', fontSize: 14, margin: 0 }}>
+          <input type="checkbox" style={{ width: 'auto', flex: 'none' }} className="mt-1" checked={!!cfg[key]} data-testid={'browse-' + key} onChange={e => update(key, e.target.checked)} />
+          <span>{title}<span className="block text-xs text-[var(--text-muted)]">{hint}</span></span></label>)}
+      </div>
+      <div className="space-y-2">
+        <p className="text-sm font-medium">Вкладки и задания</p>
+        {tabs.length === 0 && <p className="text-sm text-[var(--text-muted)]">Вкладок Джарвиса нет. Попросите ассистента открыть сайт.</p>}
+        {tabs.map(t => {
+          const run = active.find(r => r.id === t.run);
+          return <div key={t.tab} className="border border-[var(--border)] rounded-xl p-3 space-y-1 text-sm" data-testid="browse-tab">
+            <p className="font-medium">{t.name} <span className="text-xs text-[var(--text-muted)]">id {t.tab}</span></p>
+            {t.title && <p className="text-xs break-words">{t.title}{t.playing ? ' · играет' : ''}</p>}
+            <p className="text-xs text-[var(--text-muted)] break-words">{run ? `Идёт: «${run.task}», шаг ${run.steps} из ${run.max_steps}, $${run.cost_usd}${run.status === 'waiting' ? ' — ждёт ответ' : ''}` : 'Свободна'}</p>
+            <div className="flex flex-wrap gap-2">
+              {run && <button className="btn-secondary text-xs" disabled={!!busy} onClick={() => post('stop', { id: run.id })}>Остановить</button>}
+              <button className="btn-secondary text-xs" disabled={!!busy || outdated} onClick={async () => { const j = await post('shot', { tab: t.tab }); if (j && j.ok) setShot(j); }}>Скриншот</button>
+              <button className="btn-secondary text-xs" disabled={!!busy || outdated || !cfg.sendShots} onClick={() => post('shot', { tab: t.tab, telegram: true })}>В Telegram</button>
+              <button className="btn-secondary text-xs" disabled={!!busy} onClick={() => post('stop', { id: t.tab, close_tab: true })}>Закрыть вкладку</button>
+            </div>
+          </div>;
+        })}
+        {shot && <div className="space-y-1"><img alt="Снимок вкладки" className="max-w-full rounded-lg border border-[var(--border)]" src={'data:image/jpeg;base64,' + shot.image} data-testid="browse-shot" />
+          <button className="btn-secondary text-xs" onClick={() => setShot(null)}>Скрыть снимок</button></div>}
+      </div>
+      {(info?.reports || []).length > 0 && <details className="text-sm"><summary className="cursor-pointer">Последние задания</summary>
+        <div className="space-y-1 mt-2">{(info.reports || []).slice().reverse().slice(0, 10).map(r => <p key={r.id} className="text-xs break-words">
+          <b>{r.name || r.id}</b> · {r.status} · {r.steps}/{r.max_steps || '?'} действий{r.cost_usd ? ' · $' + r.cost_usd : ''}{r.message ? ' — ' + r.message : ''}</p>)}</div>
+      </details>}
+    </div>
+  </AssistantBlock>;
+}
+
+function BrowseLoader({ load }) {
+  React.useEffect(() => { load(); const t = setInterval(load, 5000); return () => clearInterval(t); }, [load]);
+  return null;
 }
 
 // Плановые задачи, которые ассистент ставит сам (plan_skill.py): напоминания и поручения.
@@ -10539,6 +10637,7 @@ function VoiceAssistantSettings({ data, setData }) {
 
       <PlannedTasksBlock data={data} />
       <RoutesBlock data={data} />
+      <BrowseBlock data={data} setData={setData} />
 
       <VoiceReplyBlock data={data} setData={setData} />
 

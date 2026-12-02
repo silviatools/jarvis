@@ -4447,7 +4447,7 @@ def study_join() -> dict:
     if not link:
         return {"ok": False, "error": f"У пары «{public['subject'] or 'Пара'}» {public['date']} {public['start']} нет ссылки на подключение.",
                 "lesson": public, "relation": relation}
-    opened = browse_skill.open_page(link, "Пара: " + (public["subject"] or "занятие"))
+    opened = browse_skill.open_page(link, "Пара: " + (public["subject"] or "занятие"), env=_browse_env())
     if not opened.get("ok"):
         return {"ok": False, "error": opened.get("error") or "Не удалось открыть ссылку на ПК.",
                 "lesson": public, "relation": relation}
@@ -7164,7 +7164,7 @@ def execute_assistant_tool(name: str, inp: dict, app: dict, site_url: str, with_
                 chat_id = None
         return browse_skill.execute(name, inp, (app or {}).get("telegramSkills"), _browse_decide,
                                    lambda: browse_skill.skill_on((load_app_data() or {}).get("telegramSkills")),
-                                   _browse_notify, chat_id)
+                                   _browse_notify, chat_id, env=_browse_env(vision=notes_docs._vision_on()))
     if name in route_skill.TOOL_NAMES:
         if not route_skill.skill_on((app or {}).get("telegramSkills")):
             return {"error": "Навык «Места, маршруты и пробки» выключен."}
@@ -7531,7 +7531,7 @@ def _log_call(provider: str, model: str, role: str, func: str, effort: str, usag
 _LOOP_FALLBACK = {"maxSteps": 8, "sameCallRetries": 0, "errorStop": 4, "resultMaxChars": 30000,
                   "dedupeReads": True, "validateArgs": True, "finalAnswerOnLimit": True}
 # Чтения, повтор которых с теми же аргументами и без записей между ними ничего не даёт: модель уже получила эти данные выше.
-_READ_TOOLS = {"get_data", "get_weather", "calendar_list", "calendar_list_events", "reminders_list", "study_schedule"}
+_READ_TOOLS = {"get_data", "get_weather", "calendar_list", "calendar_list_events", "reminders_list", "study_schedule", "browse_tabs", "browse_status"}
 _NEUTRAL_TOOLS = {"tools_more", "navigate"}
 # Результаты чтения файлов и вложений не обрезаем: пользователь просит разобрать документ целиком.
 _NO_TRUNC_TOOL = re.compile(r"attachment|_read$|read_file|get_file|received_file|file_read")
@@ -9011,7 +9011,18 @@ def _llm_text(conf, system: str, user: str, max_tokens: int = 2500, timeout: int
     return "".join(b.get("text", "") for b in (j.get("content") or []) if b.get("type") == "text").strip()
 
 
+_vision_cost = threading.local()
+
+
+def _pop_vision_cost():
+    """(был_ли_вызов, цена или None) последнего снимка-запроса в этом потоке; сбрасывает."""
+    got = getattr(_vision_cost, "val", None)
+    _vision_cost.val = None
+    return got
+
+
 def _vision_decide(system, context, shot, func):
+    _vision_cost.val = None
     conf = _ai_conf(load_app_data())
     if not conf:
         raise RuntimeError("Настройте ключ и модель ИИ в настройках ассистента.")
@@ -9043,6 +9054,10 @@ def _vision_decide(system, context, shot, func):
         usage = ai_usage.usage_from_claude(result.get("usage")) if ai_usage else {}
     if ai_usage:
         _log_call(provider, model, conf[5], func, conf[4], usage)
+        try:
+            _vision_cost.val = (True, ai_usage.priced_usd(provider, model, usage))
+        except Exception:
+            _vision_cost.val = (True, None)
     # Never interpret model output as code. Only the validated action protocol is accepted.
     text = text.strip()
     if text.startswith("```") and text.endswith("```"):
@@ -9068,6 +9083,23 @@ def _browse_notify(chat_id, text):
 
 def _browse_decide(system, context, shot):
     return _vision_decide(system, context, shot, "browse")
+
+
+def _browse_photo(chat_id, data: bytes, caption: str) -> bool:
+    """Снимок вкладки — владельцу картинкой. Только в памяти: на диск не пишется и в лог не попадает."""
+    token = get_token()
+    if not token or not chat_id or not tg_bot or not data:
+        return False
+    try:
+        tg_bot.api(token, "sendPhoto", {"chat_id": chat_id, "caption": caption[:1000]}, files={"photo": ("tab.jpg", data, "image/jpeg")})
+    except Exception as exc:
+        print(f"  browse photo: {type(exc).__name__}", flush=True)
+        return False
+    return True
+
+
+def _browse_env(vision: bool = False) -> dict:
+    return {"cfg": lambda: browse_skill.config(load_app_data()), "usd": _pop_vision_cost, "photo": _browse_photo, "vision": vision}
 
 
 def _study_owner_chats(app) -> list:
@@ -13424,6 +13456,13 @@ class JarvisHandler(SimpleHTTPRequestHandler):
             self._json(200, {"tools": moodle_skill.TOOLS if moodle_skill.skill_on(state) else [], "prompt": moodle_skill.prompt_section(state)})
         elif route == "/api/browse/tools":
             self._json(200, browse_skill.voice_payload((load_app_data() or {}).get("telegramSkills")))
+        elif route == "/api/browse/status":
+            app = load_app_data() or {}
+            out = browse_skill.status()
+            out["enabled"] = browse_skill.skill_on(app.get("telegramSkills"))
+            out["config"] = browse_skill.config(app)
+            out["limits"] = {"extensionVersion": browse_skill.TABS_VERSION_TEXT}
+            self._json(200, out)
         elif route == "/api/routes/tools":
             self._json(200, route_skill.voice_payload((load_app_data() or {}).get("telegramSkills")))
         elif route == "/api/routes/status":
@@ -13714,6 +13753,8 @@ class JarvisHandler(SimpleHTTPRequestHandler):
             self._moodle_tool_post()
         elif route == "/api/browse/tool":
             self._browse_tool_post()
+        elif route in ("/api/browse/stop", "/api/browse/shot"):
+            self._browse_ui_post(route)
         elif route.startswith("/api/routes/"):
             self._routes_post(route)
         elif route == "/api/student/check":
@@ -15590,6 +15631,38 @@ class JarvisHandler(SimpleHTTPRequestHandler):
             return
         self._json(200, execute_assistant_tool(payload["name"], payload.get("input", {}), load_app_data() or {}, ""))
 
+    def _browse_ui_post(self, route: str):
+        """Кнопки раздела «Сайты на моём ПК» в настройках: остановить задание, показать снимок вкладки (в память страницы, не на диск)."""
+        length = self._content_length()
+        if length is None or not 0 <= length <= 4096:
+            self._json(413, {"ok": False})
+            return
+        try:
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(payload, dict):
+                raise ValueError()
+        except (ValueError, TypeError):
+            self._json(400, {"ok": False})
+            return
+        app = load_app_data() or {}
+        if not browse_skill.skill_on(app.get("telegramSkills")):
+            self._json(200, {"ok": False, "error": "Навык «Сайты на моём ПК» выключен."})
+            return
+        if route == "/api/browse/stop":
+            self._json(200, browse_skill.stop(str(payload.get("id") or "") or None, close_tab=payload.get("close_tab") is True))
+            return
+        shot = browse_skill.capture_tab(payload.get("tab"), browse_skill.config(app), payload.get("others") is True)
+        if shot.get("ok") and payload.get("telegram") is True:
+            chat = None
+            try:
+                chat = ((tg_user.status() or {}).get("me") or {}).get("id") if tg_user else None
+            except Exception:
+                chat = None
+            cfg = browse_skill.config(app)
+            sent = bool(cfg["sendShots"] and chat and _browse_photo(chat, base64.b64decode(shot["image"]), "Вкладка: " + (shot["title"] or shot["url"] or shot["tab"])))
+            shot["sent_to_telegram"] = sent
+        self._json(200, shot)
+
     def _browse_tool_post(self):
         length = self._content_length()
         if length is None or not 0 <= length <= 8192:
@@ -15602,7 +15675,10 @@ class JarvisHandler(SimpleHTTPRequestHandler):
         except (ValueError, TypeError):
             self._json(400, {"ok": False})
             return
-        self._json(200, execute_assistant_tool(payload["name"], payload.get("input", {}), load_app_data() or {}, ""))
+        out = execute_assistant_tool(payload["name"], payload.get("input", {}), load_app_data() or {}, "")
+        if isinstance(out, dict) and out.pop("_image", None):
+            out["note"] = "Картинку здесь не показать: снимок ушёл в Telegram, если отправка включена."
+        self._json(200, out)
 
     def _plan_post(self, route: str):
         """Плановые задачи: управление из настроек и вызов инструментов голосовым ассистентом."""
