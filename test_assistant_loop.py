@@ -330,8 +330,12 @@ class ResultSizeTests(LoopBase):
     def setUp(self):
         super().setUp()
         self._dom = dict(jarvis.ASSISTANT_DATA_DOMAINS)
+        self._soft = jarvis._GET_DATA_SOFT_CHARS
+        # Жёсткая обрезка цикла проверяется при отключённом мягком ужатии get_data.
+        jarvis._GET_DATA_SOFT_CHARS = 10 ** 9
         jarvis.ASSISTANT_DATA_DOMAINS["house_tasks"] = ("x", lambda app: {"items": ["x" * 50] * 2000})
-        self.addCleanup(lambda: (jarvis.ASSISTANT_DATA_DOMAINS.clear(), jarvis.ASSISTANT_DATA_DOMAINS.update(self._dom)))
+        self.addCleanup(lambda: (jarvis.ASSISTANT_DATA_DOMAINS.clear(), jarvis.ASSISTANT_DATA_DOMAINS.update(self._dom),
+                                 setattr(jarvis, "_GET_DATA_SOFT_CHARS", self._soft)))
 
     def test_huge_result_is_cut_with_a_note(self):
         self.script(oai_tools(("get_data", {"domain": "house_tasks"})), oai_text("ок"))
@@ -343,6 +347,15 @@ class ResultSizeTests(LoopBase):
         row = self.diag("tool")[0]
         self.assertTrue(row["trunc"])
         self.assertGreater(row["res"], 100000)
+
+    def test_get_data_soft_pack_avoids_hard_trunc(self):
+        jarvis._GET_DATA_SOFT_CHARS = 16000
+        self.script(oai_tools(("get_data", {"domain": "house_tasks"})), oai_text("ок"))
+        _, stats = self.run_openai(make_app({"resultMaxChars": 30000}))
+        content = self.tool_msgs(1)[-1]["content"]
+        self.assertNotIn("РЕЗУЛЬТАТ ОБРЕЗАН", content)
+        self.assertIn("truncated", content)
+        self.assertEqual(stats["trunc"], 0)
 
     def test_default_limit_keeps_normal_results_whole(self):
         jarvis.ASSISTANT_DATA_DOMAINS["house_tasks"] = ("x", lambda app: {"items": ["x" * 50] * 100})
@@ -364,6 +377,34 @@ class ResultSizeTests(LoopBase):
 
 
 # ── Префикс и кэш ────────────────────────────────────────────────────────────
+
+class GetDataPackTests(unittest.TestCase):
+    def test_summary_section_and_soft_pack(self):
+        slice_ = {
+            "budgetCategories": [{"id": "c1", "name": "Еда"}],
+            "budgetExpenses": [{"id": f"e{i}", "title": f"трата {i}", "amount": i, "note": "n" * 80} for i in range(400)],
+            "budgetCashflowOps": [{"id": f"o{i}", "note": "x" * 400} for i in range(400)],
+            "budgetDebts": [], "budgetPlans": [], "budgetPlanCategories": [], "budgetPlanValues": {},
+            "budgetFactValues": {}, "budgetIncomeSources": [], "budgetIncomeValues": {},
+            "budgetIncomeFactValues": {}, "budgetRecurring": [], "budgetRecurringCategories": [],
+            "budgetSupplements": [], "budgetSupplementAssignments": {}, "debtTransactions": [],
+            "savingsTransactions": [], "budgetCashflowAccounts": [], "budgetMonthlyNotes": [],
+        }
+        app = {"activeBudgetUserId": "u1", "budgetByUser": {"u1": slice_}, "telegramSkills": {}, "settings": {}}
+        full = jarvis.execute_assistant_tool("get_data", {"domain": "budget"}, app, "", False)
+        self.assertTrue(isinstance(full, dict))
+        packed = json.dumps(full, ensure_ascii=False)
+        self.assertLessEqual(len(packed), jarvis._GET_DATA_SOFT_CHARS + 800)
+        self.assertTrue(full.get("truncated") or full.get("summary") or len(packed) <= jarvis._GET_DATA_SOFT_CHARS)
+        summary = jarvis.execute_assistant_tool("get_data", {"domain": "budget", "summary": True}, app, "", False)
+        self.assertTrue(summary.get("summary"))
+        self.assertIn("data", summary)
+        section = jarvis.execute_assistant_tool("get_data", {"domain": "budget", "section": "expenses", "limit": 5}, app, "", False)
+        self.assertIn("expenses", section)
+        self.assertLessEqual(len(section["expenses"]), 5)
+        bad = jarvis.execute_assistant_tool("get_data", {"domain": "budget", "section": "nope"}, app, "", False)
+        self.assertEqual(bad.get("error"), "unknown_section")
+
 
 class PrefixTests(LoopBase):
     def prefixes(self):
@@ -393,7 +434,38 @@ class PrefixTests(LoopBase):
         static, dynamic = jarvis.build_assistant_system_prompt(make_app(), True, compact=True, split=True)
         self.assertNotIn("СЕГОДНЯ:", static)
         self.assertIn("СЕГОДНЯ:", dynamic)
+        self.assertIn("МСК", dynamic)
         self.assertEqual(static, jarvis.build_assistant_system_prompt(make_app(), True, compact=True, split=True)[0])
+
+    def test_plan_clock_lives_in_dynamic_tail_so_sys_hash_stays(self):
+        """Минуты планирования раньше жили в середине static и ломали prefix при том же static_head."""
+        import datetime as dt
+        import plan_skill
+        import ai_diag
+        saved_today, saved_now = jarvis.today_msk, plan_skill.now_msk
+        self.addCleanup(setattr, jarvis, "today_msk", saved_today)
+        self.addCleanup(setattr, plan_skill, "now_msk", saved_now)
+        jarvis.today_msk = lambda: dt.date(2026, 12, 3)
+        app = make_app(extra={"telegramSkills": {}, "knowledgeNotes": [{"id": "1", "text": "живу в Москве"}]})
+        groups = ["core", "plan", "widgets", "bot_history", "study"]
+        hashes = []
+        for minute in (10, 11, 12):
+            plan_skill.now_msk = lambda m=minute: dt.datetime(2026, 12, 3, 22, m, tzinfo=plan_skill.MSK)
+            static, dynamic = jarvis.build_assistant_system_prompt(app, True, groups=groups, compact=True, split=True)
+            self.assertNotIn(f"22:{minute:02d}", static)
+            self.assertIn(f"22:{minute:02d}", dynamic)
+            hashes.append(ai_diag.text_hash(static))
+        self.assertEqual(len(set(hashes)), 1)
+
+    def test_two_turns_same_skills_keep_prefix_despite_different_user_text(self):
+        self.script(oai_text("ок"))
+        app = make_app()
+        self.run_openai(app, text="первый вопрос про погоду")
+        self.run_openai(app, text="совсем другой текст запроса")
+        rows = [r for r in self.diag("step") if r.get("step") == 1]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["sys_hash"], rows[1]["sys_hash"])
+        self.assertEqual(rows[0]["prefix"], rows[1]["prefix"])
 
     def test_prefix_changes_when_the_skill_set_changes(self):
         self.script(oai_text("a"))

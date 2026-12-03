@@ -290,6 +290,14 @@ class BrowseRunTests(Base):
         offline = b.execute('browse_start', {'task': 'https://kontur.ru/'}, {'web_browse': True}, None, lambda: True, lambda *_a: 1, 7)
         self.assertIn(b.TABS_VERSION_TEXT, offline['error'])
         self.poll()
+        missing = b.execute('browse_start', {'task': 'найди цены'}, {'web_browse': True}, None, lambda: True, lambda *_a: 1, 7)
+        self.assertFalse(missing['ok'])
+        self.assertIn('url', missing['error'])
+        self.assertTrue(missing.get('hint'))
+        alias = b.execute('browse_start', {'task': 'найди цены', 'link': 'https://kontur.ru/'},
+                          {'web_browse': True}, None, lambda: True, self.notify, 7)
+        self.assertNotIn('Нужно указать url', alias.get('error') or '')
+        self.assertFalse('адрес сайта' in (alias.get('error') or ''))
         for task, url in (('найди цены', None), ('x', 'javascript:alert(1)'), ('x', 'https://user:secret@kontur.ru/')):
             result = b.execute('browse_start', {'task': task} if url is None else {'task': task, 'url': url},
                                {'web_browse': True}, None, lambda: True, lambda *_a: 1, 7)

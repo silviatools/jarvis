@@ -550,3 +550,10 @@ class MaxTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MaxErrorClassTest(unittest.TestCase):
+    def test_rate_and_session_classes(self):
+        import ai_diag
+        self.assertEqual(ai_diag.classify_error({"error": "MAX временно ограничил запросы к этому чату — подождите и не повторяйте сразу."}), "rate_limit")
+        self.assertEqual(ai_diag.classify_error({"error": "Сессия MAX недействительна — войдите заново в Настройки → MAX."}), "disabled")
