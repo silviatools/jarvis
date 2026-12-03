@@ -1143,7 +1143,31 @@
   .st-col-name { font-weight: 650; font-size: 15px; line-height: 1.2; overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
   .st-col-sub { font-size: 11.5px; color: var(--text-muted); }
   .st-col-over { color: #dc2626; font-weight: 600; }
-  .st-ring { color: var(--text); flex-shrink: 0; }
+  .st-points-line {
+    display: block; width: 100%; margin-top: 2px; padding: 0; border: none; background: none; cursor: pointer;
+    text-align: left; font-size: 12px; font-weight: 650; color: var(--text);
+  }
+  .st-points-line.empty { color: var(--text-muted); font-weight: 600; text-decoration: underline; text-decoration-style: dashed; text-underline-offset: 2px; }
+  .st-points-line .st-points-final { font-weight: 650; color: var(--c); }
+  .st-points-form {
+    margin: 0 10px 8px; padding: 8px; border-radius: 12px; display: flex; flex-direction: column; gap: 8px;
+    border: 1px solid color-mix(in srgb, var(--c) 35%, var(--border)); background: var(--surface);
+  }
+  .st-points-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-muted); }
+  .st-points-form input[inputmode="decimal"] {
+    width: 100%; border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; font-size: 16px;
+    background: var(--bg); color: var(--text);
+  }
+  .st-points-check { flex-direction: row !important; align-items: center; gap: 8px; min-height: 36px; font-size: 13px; color: var(--text); }
+  .st-points-check input { width: 18px; height: 18px; padding: 0; flex-shrink: 0; }
+  .st-points-actions { display: flex; gap: 6px; }
+  .st-points-actions button { min-height: 36px; }
+  .st-gradebar {
+    display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; padding: 2px 0 4px; align-items: center;
+  }
+  .st-gradebar-label { font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--text-subtle); flex-shrink: 0; }
+  .st-filter-empty { text-align: center; padding: 36px 16px; color: var(--text-muted); font-size: 14px; }
+  .st-filter-empty button { margin-top: 10px; }
   .st-note-btn {
     width: 28px; height: 28px; border-radius: 8px; font-size: 14px; display: flex; align-items: center; justify-content: center;
     opacity: .35; filter: grayscale(1); transition: all .2s; flex-shrink: 0;
@@ -1493,6 +1517,7 @@
     .st-search input { flex: 1; min-width: 0; border: none; outline: none; background: transparent; font-size: 13.5px; color: var(--text); padding: 0; }
     .st-search button { display: flex; color: var(--text-subtle); padding: 2px; }
     .st-chips { justify-content: center; flex-wrap: wrap; overflow: visible; margin-bottom: 12px; }
+    .st-gradebar { justify-content: center; }
     .st-subjbar { justify-content: center; flex-wrap: wrap; overflow: visible; margin-bottom: 18px; }
 
     .st-board::before, .st-board::after { content: ''; margin: auto; }   /* центр, пока колонки помещаются; иначе обычная прокрутка */
@@ -17135,7 +17160,7 @@ const VOICE_DATA_DOMAINS = {
     },
   },
   study: {
-    label: 'Учёба: предметы и задания. Журнал предмета (факты, баллы, зачёты) этим снимком не приходит — его читай и правь инструментами study_journal_list / study_journal_write / study_journal_delete',
+    label: 'Учёба: предметы и задания. Журнал предмета (факты, баллы points, промежуточный passed, final_passed — сдал окончательно, зачёты) этим снимком не приходит — его читай и правь инструментами study_journal_list / study_journal_write / study_journal_delete',
     get: d => ({ subjects: d.studySubjects || [], tasks: (d.studyTasks || []).filter(t => t.status !== 'done' || (t.doneAt || 0) > Date.now() - 30 * 86400000) }),
   },
   wishlist: {
@@ -45366,7 +45391,30 @@ function studyJournalGradeLine(e) {
   if (e.need) bits.push('для зачёта ' + e.need);
   if (e.passed === true) bits.push('сдал');
   else if (e.passed === false) bits.push('не сдал');
+  if (e.finalPassed === true) bits.push('сдал окончательно');
   return bits.join(', ');
+}
+function studyGradePoints(grade) {
+  if (!grade || grade.points == null || grade.points === '') return null;
+  const n = Number(grade.points);
+  return Number.isFinite(n) ? n : null;
+}
+function studyFormatPoints(n) {
+  if (n == null) return '';
+  return n === Math.trunc(n) ? String(Math.trunc(n)) : String(n);
+}
+// Пустые баллы не попадают ни в «меньше 50», ни в «50 и больше». Ровно 50 — во втором.
+// «ещё нет» — finalPassed не true (нет отметки тоже). Оба фильтра сразу — И.
+function studyGradeMatch(grade, pointsFilter, passFilter) {
+  if (pointsFilter) {
+    const n = studyGradePoints(grade);
+    if (n == null) return false;
+    if (pointsFilter === 'lt' && !(n < 50)) return false;
+    if (pointsFilter === 'gte' && !(n >= 50)) return false;
+  }
+  if (passFilter === 'yes' && !(grade && grade.finalPassed === true)) return false;
+  if (passFilter === 'no' && !!(grade && grade.finalPassed === true)) return false;
+  return true;
 }
 function studyJournalExamLine(e) {
   if (!e) return '';
@@ -45382,7 +45430,7 @@ function StudyJournalModal({ subject, entries, onClose, onChange }) {
   const [edit, setEdit] = useState(null);
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
-  const [g, setG] = useState({ points: '', pointsMax: '', need: '', passed: '' });
+  const [g, setG] = useState({ points: '', pointsMax: '', need: '', passed: '', finalPassed: false });
   const blankExam = { text: 'Зачёт', date: '', time: '', place: '', format: '', deadline: '', note: '' };
   const [exam, setExam] = useState(blankExam);
   const gradeKey = grade ? `${grade.id}:${grade.updatedAt}` : '';
@@ -45393,6 +45441,7 @@ function StudyJournalModal({ subject, entries, onClose, onChange }) {
       pointsMax: cur && cur.pointsMax != null ? cur.pointsMax : '',
       need: (cur && cur.need) || '',
       passed: cur && cur.passed === true ? 'yes' : cur && cur.passed === false ? 'no' : '',
+      finalPassed: !!(cur && cur.finalPassed === true),
     });
   }, [gradeKey]);
   const call = async (body) => {
@@ -45416,6 +45465,7 @@ function StudyJournalModal({ subject, entries, onClose, onChange }) {
     action: grade ? 'update' : 'add', ...(grade ? { id: grade.id } : { subjectId: subject.id }),
     kind: 'grade', points: num(g.points), points_max: num(g.pointsMax), need: g.need,
     passed: g.passed === 'yes' ? true : g.passed === 'no' ? false : null,
+    final_passed: !!g.finalPassed,
   });
   const saveExam = (row, isNew) => call({
     action: isNew ? 'add' : 'update',
@@ -45433,11 +45483,15 @@ function StudyJournalModal({ subject, entries, onClose, onChange }) {
           <label>Из<input inputMode="decimal" value={g.pointsMax} onChange={e => setG({ ...g, pointsMax: e.target.value })} /></label>
           <label>Для зачёта<input value={g.need} placeholder="60 баллов" onChange={e => setG({ ...g, need: e.target.value })} /></label>
           <label>Сдал
-            <select value={g.passed} onChange={e => setG({ ...g, passed: e.target.value })}>
+            <select value={g.passed} onChange={e => setG({ ...g, passed: e.target.value })} data-testid="study-journal-passed">
               <option value="">не отмечено</option>
               <option value="yes">сдал</option>
               <option value="no">не сдал</option>
             </select>
+          </label>
+          <label className="st-points-check" style={{ gridColumn: '1 / -1' }}>
+            <input type="checkbox" checked={!!g.finalPassed} data-testid="study-journal-final" onChange={e => setG({ ...g, finalPassed: e.target.checked })} />
+            Сдал окончательно
           </label>
         </div>
         <div className="flex gap-2 mt-2">
@@ -45536,6 +45590,8 @@ function StudyView({ data, setData, onBack }) {
   const [activeCol, setActiveCol] = useState(0);
   const [journals, setJournals] = useState([]);
   const [journalFor, setJournalFor] = useState(null);
+  const [pointsFilter, setPointsFilter] = useState(''); // '' | lt | gte
+  const [passFilter, setPassFilter] = useState(''); // '' | yes | no
   const boardRef = useRef(null);
   const reloadJournals = () => fetch('/api/study/journals').then(r => (r.ok ? r.json() : { entries: [] })).then(j => setJournals(j.entries || [])).catch(() => {});
   useEffect(() => { reloadJournals(); }, []);
@@ -45630,6 +45686,13 @@ function StudyView({ data, setData, onBack }) {
   }, [live]);
 
   const q = query.trim().toLowerCase();
+  const gradeBySubject = useMemo(() => {
+    const map = {};
+    journals.forEach(e => { if (e.kind === 'grade' && e.subjectId && !map[e.subjectId]) map[e.subjectId] = e; });
+    return map;
+  }, [journals]);
+  const gradeOn = !!(pointsFilter || passFilter);
+  const subjectMatchesGrade = (id) => studyGradeMatch(gradeBySubject[id], pointsFilter, passFilter);
   const subjName = useMemo(() => Object.fromEntries(subjects.map(s => [s.id, s.name || ''])), [subjects]);
   const textMatch = (t) => !q || [
     t.title, t.note, subjName[t.subjectId],
@@ -45810,15 +45873,25 @@ function StudyView({ data, setData, onBack }) {
         </div>
       )}
 
+      <div className="st-gradebar" data-testid="study-grade-filters">
+        <span className="st-gradebar-label">Предметы</span>
+        <button type="button" data-testid="study-filter-lt50" className={`st-chip ${pointsFilter === 'lt' ? 'on' : ''}`} onClick={() => setPointsFilter(v => (v === 'lt' ? '' : 'lt'))}>меньше 50</button>
+        <button type="button" data-testid="study-filter-gte50" className={`st-chip ${pointsFilter === 'gte' ? 'on' : ''}`} onClick={() => setPointsFilter(v => (v === 'gte' ? '' : 'gte'))}>50 и больше</button>
+        <button type="button" data-testid="study-filter-passed" className={`st-chip ${passFilter === 'yes' ? 'on' : ''}`} onClick={() => setPassFilter(v => (v === 'yes' ? '' : 'yes'))}>сдал окончательно</button>
+        <button type="button" data-testid="study-filter-open" className={`st-chip ${passFilter === 'no' ? 'on' : ''}`} onClick={() => setPassFilter(v => (v === 'no' ? '' : 'no'))}>ещё нет</button>
+        {gradeOn && <button type="button" className="st-chip-clear" data-testid="study-filter-reset" onClick={() => { setPointsFilter(''); setPassFilter(''); }}>Сбросить</button>}
+      </div>
+
       {/* Полоса предметов: быстрый переход к столбцу */}
       <div className="st-subjbar">
-        {subjects.map((s, i) => {
+        {subjects.filter(s => subjectMatchesGrade(s.id)).map((s, i) => {
           const n = active.filter(t => t.subjectId === s.id && matches(t)).length;
           return (
             <span key={s.id} style={{ display: 'contents' }}>
               <button
                 className={`st-subjpill ${view === 'board' && i === activeCol ? 'on' : ''}`}
                 style={{ '--c': s.color }}
+                data-testid={`study-pill-${s.id}`}
                 onClick={() => jumpTo(i)}
               >
                 <span>{s.emoji || '📘'}</span>{s.name}{n > 0 && <i>{n}</i>}
@@ -45832,8 +45905,14 @@ function StudyView({ data, setData, onBack }) {
       </div>
 
       {view === 'board' ? (
+        gradeOn && subjects.filter(s => subjectMatchesGrade(s.id) && (!q || live.some(t => t.subjectId === s.id && matches(t)))).length === 0 ? (
+          <div className="st-filter-empty" data-testid="study-filter-empty">
+            <div>Ничего не подошло</div>
+            <button type="button" className="btn-secondary text-sm" data-testid="study-filter-reset-empty" onClick={() => { setPointsFilter(''); setPassFilter(''); }}>Сбросить фильтры</button>
+          </div>
+        ) : (
         <div className="st-board" ref={boardRef} onScroll={onBoardScroll}>
-          {subjects.filter(s => !q || live.some(t => t.subjectId === s.id && matches(t))).map(s => (
+          {subjects.filter(s => subjectMatchesGrade(s.id) && (!q || live.some(t => t.subjectId === s.id && matches(t)))).map(s => (
             <StudyColumn
               key={s.id}
               subject={s}
@@ -45850,6 +45929,7 @@ function StudyView({ data, setData, onBack }) {
               }))}
               journalEntries={journals.filter(e => e.subjectId === s.id)}
               onJournal={() => setJournalFor(s)}
+              onJournalsChange={reloadJournals}
             />
           ))}
           <button className="st-col-add" onClick={() => setManage(true)}>
@@ -45857,8 +45937,16 @@ function StudyView({ data, setData, onBack }) {
             Предмет
           </button>
         </div>
+        )
       ) : (
-        <StudyAgenda tasks={active.filter(matches)} subjects={subjects} onOpen={setEditing} onStatus={setStatus} />
+        gradeOn && !subjects.some(s => subjectMatchesGrade(s.id)) ? (
+          <div className="st-filter-empty" data-testid="study-filter-empty">
+            <div>Ничего не подошло</div>
+            <button type="button" className="btn-secondary text-sm" data-testid="study-filter-reset-empty" onClick={() => { setPointsFilter(''); setPassFilter(''); }}>Сбросить фильтры</button>
+          </div>
+        ) : (
+          <StudyAgenda tasks={active.filter(t => matches(t) && subjectMatchesGrade(t.subjectId))} subjects={subjects.filter(s => subjectMatchesGrade(s.id))} onOpen={setEditing} onStatus={setStatus} />
+        )
       )}
 
       {editing && (
@@ -45901,23 +45989,55 @@ function StudyView({ data, setData, onBack }) {
   );
 }
 
-function StudyRing({ value, total, color, size = 30 }) {
-  const r = (size - 5) / 2;
-  const c = 2 * Math.PI * r;
-  const pct = total ? value / total : 0;
+function StudyPointsEditor({ subject, grade, onClose, onChange }) {
+  const known = studyGradePoints(grade);
+  const [text, setText] = useState(known == null ? '' : studyFormatPoints(known));
+  const [fin, setFin] = useState(!!(grade && grade.finalPassed === true));
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  const save = async () => {
+    const raw = String(text).trim().replace(',', '.');
+    let points = null;
+    if (raw !== '') {
+      const n = Number(raw);
+      if (!Number.isFinite(n)) { setErr('Баллы — число'); return; }
+      points = n;
+    }
+    if (!grade && points == null && !fin) { onClose(); return; }
+    setErr('');
+    setBusy(true);
+    try {
+      const res = await fetch('/api/study/journals', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: grade ? 'update' : 'add',
+          ...(grade ? { id: grade.id } : { subjectId: subject.id }),
+          kind: 'grade', points, final_passed: !!fin,
+        }),
+      });
+      const j = await res.json();
+      if (j.error) { setErr(j.error); return; }
+      await onChange();
+      onClose();
+    } catch (e) {
+      setErr('Сервер не ответил');
+    } finally { setBusy(false); }
+  };
   return (
-    <svg width={size} height={size} className="st-ring">
-      <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="currentColor" strokeOpacity=".12" strokeWidth="3.5" />
-      <circle
-        cx={size / 2} cy={size / 2} r={r} fill="none" stroke={color} strokeWidth="3.5" strokeLinecap="round"
-        strokeDasharray={c} strokeDashoffset={c * (1 - pct)}
-        transform={`rotate(-90 ${size / 2} ${size / 2})`}
-        style={{ transition: 'stroke-dashoffset .6s cubic-bezier(.2,.8,.2,1)' }}
-      />
-      <text x="50%" y="52%" dominantBaseline="middle" textAnchor="middle" fontSize="9" fontWeight="700" fill="currentColor">
-        {total ? Math.round(pct * 100) : 0}
-      </text>
-    </svg>
+    <div className="st-points-form" data-testid={`study-points-form-${subject.id}`}>
+      {err && <div className="text-sm text-amber-600">{err}</div>}
+      <label>Баллы
+        <input inputMode="decimal" value={text} placeholder="например 42" data-testid={`study-points-input-${subject.id}`} onChange={e => setText(e.target.value)} />
+      </label>
+      <label className="st-points-check">
+        <input type="checkbox" checked={fin} data-testid={`study-final-${subject.id}`} onChange={e => setFin(e.target.checked)} />
+        Сдал окончательно
+      </label>
+      <div className="st-points-actions">
+        <button type="button" className="btn-primary text-sm" disabled={busy} data-testid={`study-points-save-${subject.id}`} onClick={save}>Сохранить</button>
+        <button type="button" className="btn-secondary text-sm" disabled={busy} onClick={onClose}>Закрыть</button>
+      </div>
+    </div>
   );
 }
 
@@ -45967,11 +46087,12 @@ function StudySubjectNote({ note, onSave, startEditing }) {
   );
 }
 
-function StudyColumn({ subject, tasks, matches, filtered, onAdd, onOpen, onStatus, onToggleSub, onNote, journalEntries, onJournal }) {
+function StudyColumn({ subject, tasks, matches, filtered, onAdd, onOpen, onStatus, onToggleSub, onNote, journalEntries, onJournal, onJournalsChange }) {
   const [noteNew, setNoteNew] = useState(0);
   const [adding, setAdding] = useState(false);
   const [text, setText] = useState('');
   const [showDone, setShowDone] = useState(false);
+  const [pointsOpen, setPointsOpen] = useState(false);
   const inputRef = useRef(null);
   const activeTasks = tasks.filter(t => t.status !== 'done').sort(studyTaskSort);
   const shown = activeTasks.filter(matches);
@@ -45991,8 +46112,10 @@ function StudyColumn({ subject, tasks, matches, filtered, onAdd, onOpen, onStatu
     setText(''); // поле остаётся открытым — можно вбивать задания подряд
   };
 
+  const pts = studyGradePoints(jGrade);
+  const ptsLabel = pts == null ? 'баллы не указаны' : studyFormatPoints(pts);
   return (
-    <div className="st-col" style={{ '--c': subject.color }}>
+    <div className="st-col" style={{ '--c': subject.color }} data-testid={`study-col-${subject.id}`}>
       <div className="st-col-head">
         <div className="st-col-emoji">{subject.emoji || '📘'}</div>
         <div className="min-w-0 flex-1">
@@ -46001,6 +46124,16 @@ function StudyColumn({ subject, tasks, matches, filtered, onAdd, onOpen, onStatu
             {activeTasks.length ? `${activeTasks.length} в работе` : (done.length ? 'всё сдано 🎉' : 'пусто')}
             {over > 0 && <span className="st-col-over"> · {over} просроч.</span>}
           </div>
+          <button
+            type="button"
+            className={`st-points-line ${pts == null ? 'empty' : 'has'}`}
+            data-testid={`study-points-${subject.id}`}
+            title={pts == null ? 'Вписать баллы' : 'Изменить баллы'}
+            onClick={() => setPointsOpen(true)}
+          >
+            {ptsLabel}
+            {jGrade && jGrade.finalPassed === true && <span className="st-points-final"> · сдан</span>}
+          </button>
         </div>
         <button
           className={`st-note-btn ${subject.note ? 'has' : ''}`}
@@ -46010,8 +46143,16 @@ function StudyColumn({ subject, tasks, matches, filtered, onAdd, onOpen, onStatu
         <button className={`st-note-btn st-jbtn ${journal.length ? 'has' : ''}`} title="Журнал предмета" onClick={onJournal}>
           📖{journal.length > 0 && <span className="st-jcount">{journal.length}</span>}
         </button>
-        <StudyRing value={done.length} total={done.length + activeTasks.length} color={subject.color} />
       </div>
+      {pointsOpen && (
+        <StudyPointsEditor
+          key={jGrade ? `${jGrade.id}:${jGrade.updatedAt}` : 'new'}
+          subject={subject}
+          grade={jGrade}
+          onClose={() => setPointsOpen(false)}
+          onChange={onJournalsChange || (() => {})}
+        />
+      )}
       <StudySubjectNote key={noteNew} startEditing={noteNew > 0} note={subject.note} onSave={onNote} />
       {(jGrade || jExam || jFact) && (
         <button className="st-jpeek" onClick={onJournal}>

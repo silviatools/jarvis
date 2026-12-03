@@ -316,6 +316,112 @@ class StudyJournalTest(unittest.TestCase):
         self.assertTrue(rows)
         self.assertFalse(any(e.get("announced") for e in rows))
 
+    def test_points_and_final_passed_do_not_clobber_the_journal(self):
+        data = app(studySubjects=[
+            {"id": "sub-matan", "name": "Матан"},
+            {"id": "sub-phys", "name": "Физика"},
+            {"id": "sub-hist", "name": "История"},
+            {"id": "sub-chem", "name": "Химия"},
+        ])
+        added = jarvis.execute_assistant_tool(
+            "study_journal_write",
+            {"kind": "grade", "subject": "Матан", "points": 42, "points_max": 100,
+             "need": "60 баллов", "passed": False},
+            data, "")
+        self.assertTrue(added.get("ok"), added)
+        self.assertIsNone(added["entry"].get("finalPassed"))
+        closed = jarvis.execute_assistant_tool(
+            "study_journal_write",
+            {"kind": "grade", "subject": "Матан", "points": 50, "final_passed": True},
+            data, "")
+        self.assertEqual(closed["entry"]["id"], added["entry"]["id"])
+        self.assertEqual(closed["entry"]["points"], 50)
+        self.assertEqual(closed["entry"]["pointsMax"], 100)
+        self.assertEqual(closed["entry"]["need"], "60 баллов")
+        self.assertIs(closed["entry"]["passed"], False)
+        self.assertIs(closed["entry"]["finalPassed"], True)
+        fact = jarvis.execute_assistant_tool(
+            "study_journal_write", {"kind": "fact", "subject": "Матан", "text": SUMMARY}, data, "")
+        exam = jarvis.execute_assistant_tool(
+            "study_journal_write",
+            {"kind": "exam", "subject": "Матан", "date": "2026-12-20", "place": "ауд. 214"},
+            data, "")
+        self.assertTrue(fact.get("ok") and exam.get("ok"))
+        listed = jarvis.execute_assistant_tool("study_journal_list", {"subject": "Матан"}, data, "")
+        self.assertEqual(listed["journal"]["grade"]["points"], 50)
+        self.assertIs(listed["journal"]["grade"]["finalPassed"], True)
+        self.assertIs(listed["journal"]["grade"]["passed"], False)
+        self.assertEqual(len(listed["journal"]["facts"]), 1)
+        self.assertEqual(len(listed["journal"]["exams"]), 1)
+        phys = study_journal.user_apply(data, {
+            "action": "add", "subjectId": "sub-phys", "kind": "grade", "points": 49.5, "final_passed": False,
+        })
+        self.assertEqual(phys["entry"]["points"], 49.5)
+        self.assertIs(phys["entry"]["finalPassed"], False)
+        hist = study_journal.user_apply(data, {
+            "action": "add", "subjectId": "sub-hist", "kind": "grade", "final_passed": True,
+        })
+        self.assertIsNone(hist["entry"]["points"])
+        self.assertIs(hist["entry"]["finalPassed"], True)
+        empty = study_journal.user_apply(data, {
+            "action": "add", "subjectId": "sub-chem", "kind": "grade", "final_passed": False,
+        })
+        self.assertIn("error", empty)
+        cleared = study_journal.user_apply(data, {
+            "action": "update", "id": phys["entry"]["id"], "kind": "grade", "points": None, "final_passed": False,
+        })
+        self.assertTrue(cleared.get("ok"), cleared)
+        self.assertIsNone(cleared["entry"]["points"])
+        self.assertEqual(len([e for e in study_journal.list_entries() if e["kind"] == "fact"]), 1)
+        schema = next(t for t in study_journal.TOOLS if t["name"] == "study_journal_write")
+        self.assertIn("final_passed", schema["input_schema"]["properties"])
+        self.assertIn("final_passed", study_journal.PROMPT)
+        self.assertIn("окончательно", study_journal.SKILLS[0]["desc"])
+
+    def test_final_passed_is_not_the_intermediate_mark(self):
+        guessed = study_journal._guess_grade("По матану сдал окончательно, предмет закрыт")
+        self.assertIs(guessed.get("final_passed"), True)
+        self.assertNotIn("passed", guessed)
+        still = study_journal._guess_grade("Пока не сдал, для зачёта нужно 60")
+        self.assertIs(still.get("passed"), False)
+        self.assertNotIn("final_passed", still)
+
+    def test_openai_loop_sets_points_and_final_passed(self):
+        data = app()
+        calls = {"n": 0}
+        dumps = json.dumps
+
+        def post(url, headers=None, json=None, timeout=None, **kw):
+            calls["n"] += 1
+            body = json or {}
+            if calls["n"] == 1:
+                tools = body.get("tools") or []
+                names = set()
+                for t in tools:
+                    fn = t.get("function") or t
+                    names.add(fn.get("name"))
+                self.assertIn("study_journal_write", names)
+                blob = dumps(body.get("messages") or [], ensure_ascii=False)
+                self.assertIn("final_passed", blob)
+                return Resp({"choices": [{"message": {"content": None, "tool_calls": [{
+                    "id": "c1", "type": "function",
+                    "function": {"name": "study_journal_write", "arguments": dumps({
+                        "kind": "grade", "subject": "Матан", "points": 80, "final_passed": True,
+                    }, ensure_ascii=False)},
+                }]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 10, "completion_tokens": 10}})
+            return Resp({"choices": [{"message": {"content": "Матан закрыт, 80 баллов."}, "finish_reason": "stop"}],
+                         "usage": {"prompt_tokens": 10, "completion_tokens": 10}})
+
+        with patch.object(jarvis.requests, "post", side_effect=post):
+            text, _links = jarvis._assistant_loop_openai(
+                [{"role": "user", "content": "По матану 80 баллов, сдал окончательно"}],
+                "k", "gpt-test", data, "", False, effort="none")
+        self.assertIn("80", text)
+        grade = next(e for e in study_journal.list_entries("sub-matan") if e["kind"] == "grade")
+        self.assertEqual(grade["points"], 80)
+        self.assertIs(grade["finalPassed"], True)
+        self.assertIsNone(grade["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5512,7 +5512,7 @@ ASSISTANT_DATA_DOMAINS = {
             "programs": app.get("gymPrograms", []), "days": app.get("gymDays", []),
             "exercises": app.get("gymExercises", []), "sessions": app.get("gymSessions", [])[-40:],
         }),
-    "study": ("Учёба: предметы (столбцы канбана, с заметкой note о предмете/преподавателе) и задания в них (status: todo|doing|done, due YYYY-MM-DD, kind: hw|test|exam|project|lab|read|present|other, important, subtasks, note — описание задачи, comments — комментарии пользователя, attachments — вложения). journal — журнал предмета: факты, текущие баллы (points, pointsMax, need, passed) и зачёты (date, place, format, deadline, note); править его инструментами study_journal_*",
+    "study": ("Учёба: предметы (столбцы канбана, с заметкой note о предмете/преподавателе) и задания в них (status: todo|doing|done, due YYYY-MM-DD, kind: hw|test|exam|project|lab|read|present|other, important, subtasks, note — описание задачи, comments — комментарии пользователя, attachments — вложения). journal — журнал предмета: факты, текущие баллы (points, pointsMax, need, passed — промежуточно сдал или нет, finalPassed — сдал окончательно, предмет закрыт) и зачёты (date, place, format, deadline, note); править его инструментами study_journal_*",
         lambda app: {
             "subjects": app.get("studySubjects", []),
             "tasks": [t for t in app.get("studyTasks", [])

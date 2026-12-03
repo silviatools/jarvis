@@ -3,7 +3,8 @@ study_journal.py — журнал по каждому предмету «Учё�
 
 Ассистент сам ведёт три слоя и знает ситуацию по предмету:
   • память — факты из разговора и из проверки учебных чатов (срок, требование, кабинет);
-  • баллы — текущие баллы, что нужно для зачёта, сдал или нет (одна актуальная запись на предмет);
+  • баллы — текущие баллы, что нужно для зачёта, промежуточный «сдал» и отдельно «сдал окончательно»
+    (одна актуальная запись на предмет; finalPassed не заменяет passed);
   • зачёты — дата, место, форма, дедлайн допуска и заметка.
 
 Запись, правка и удаление — без отдельного подтверждения: это память предмета, её же правит пользователь
@@ -38,10 +39,12 @@ SKILLS = [
     {"id": SKILL_ID, "title": "Журналы предметов", "risk": "write", "default": True,
      "desc": ("Ассистент сам ведёт журнал по каждому предмету в «Учёбе» и опирается на него в боте, чате и голосе. "
               "Память: срок, требование, кабинет, как сдавать — добавляет, правит и удаляет, когда это прозвучало в разговоре. "
-              "Баллы: текущие баллы, сколько нужно для зачёта и сдал ли. Зачёты: дата, место, форма, дедлайн допуска и заметка. "
+              "Баллы: текущие баллы (число), сколько нужно для зачёта и промежуточная отметка «сдал / не сдал». "
+              "Отдельно — «сдал окончательно»: предмет закрыт, это не та же отметка, что промежуточный «сдал». "
+              "Зачёты: дата, место, форма, дедлайн допуска и заметка. "
               "Проверка учебных чатов пишет туда же найденные факты. Уже известное в следующий раз не присылается как новое: "
               "один раз коротко напомнит и спросит, обратили ли вы внимание. Журнал виден в столбце предмета и в задании, "
-              "его можно править руками. Подтверждение на каждую запись не спрашивает — это память предмета, правки сразу в «Учёбе»."),
+              "баллы и «сдал окончательно» правятся в шапке предмета. Подтверждение на каждую запись не спрашивает — это память предмета, правки сразу в «Учёбе»."),
      "tools": ["study_journal_list", "study_journal_write", "study_journal_delete"]},
 ]
 
@@ -62,8 +65,11 @@ TOOLS = [
      "description": (
          "Записать или поправить журнал предмета. Вызывай сам, без спроса, как только в разговоре появилось знание по предмету. "
          "kind=fact — text: что запомнить (срок, требование, кабинет, формат, преподаватель). "
-         "kind=grade — текущие баллы: points, points_max, need (что нужно для зачёта/сдачи), passed true/false или null если неизвестно. "
-         "На предмет один актуальный балл: повторный вызов обновляет его. "
+         "kind=grade — текущие баллы: points (число; без баллов поле не ставь), points_max, need (что нужно для зачёта/сдачи), "
+         "passed true/false или null — промежуточная отметка «сдал / не сдал», это не закрытие предмета. "
+         "final_passed true/false или null — предмет сдан окончательно (закрыт). Не путай с passed: "
+         "«ещё не сдал зачёт» — это passed, «предмет закрыт / сдал окончательно» — final_passed. "
+         "На предмет один актуальный балл: повторный вызов обновляет его и не затирает поля, которые не передал. "
          "kind=exam — зачёт или экзамен: date YYYY-MM-DD, time ЧЧ:ММ, place, format, deadline YYYY-MM-DD (дедлайн допуска/заметки), "
          "note, text (короткое название, например «Зачёт»). Та же дата у предмета — правка этой записи. "
          "id — если правишь конкретную запись. subject — название предмета с доски «Учёбы»."),
@@ -71,6 +77,7 @@ TOOLS = [
          "id": _STR, "subject": _STR, "kind": {"type": "string", "enum": list(KINDS)},
          "text": _STR, "points": {"type": "number"}, "points_max": {"type": "number"},
          "need": _STR, "passed": {"type": ["boolean", "null"]},
+         "final_passed": {"type": ["boolean", "null"], "description": "Предмет сдан окончательно. Не путать с passed."},
          "date": _STR, "time": _STR, "place": _STR, "format": _STR, "deadline": _STR, "note": _STR,
      }, "required": ["kind"]}},
     {"name": "study_journal_delete",
@@ -84,8 +91,10 @@ PROMPT = (
     "По каждому предмету «Учёбы» ты сам ведёшь журнал и отвечаешь из него, а не «как будто первый раз».\n"
     "а) Память (kind=fact): срок, требование, кабинет, формат сдачи, что сказал преподаватель. Как только это прозвучало "
     "в разговоре — сразу study_journal_write, без вопроса «записать?». Мелочь одного сообщения («ок», «спасибо») не пиши.\n"
-    "б) Баллы (kind=grade): текущие points, points_max, need — что нужно для зачёта или сдачи, passed — сдал или нет "
-    "(null, если неизвестно). Новый балл по тому же предмету обновляет запись, а не плодит вторую.\n"
+    "б) Баллы (kind=grade): текущие points (число), points_max, need — что нужно для зачёта или сдачи. "
+    "passed — промежуточно «сдал / не сдал» (null, если неизвестно): это ход сдачи, не закрытие предмета. "
+    "final_passed — «сдал окончательно»: true, только когда предмет закрыт; false — явно ещё нет; null — не сказано. "
+    "Новый балл по тому же предмету обновляет запись, а не плодит вторую. Поля, которые не передал, не затирай.\n"
     "в) Зачёты и экзамены (kind=exam): date, time, place, format, deadline (до какой даты допуск, работа, заявление), note. "
     "Ту же дату правь, а не дублируй.\n"
     "г) Перед ответом «что по предмету» — study_journal_list (или журнал в get_data study). Не выдумывай баллы и даты.\n"
@@ -341,7 +350,7 @@ def _active(entries, subject_id=None, kind=None):
 
 def _public(entry: dict) -> dict:
     keep = ("id", "subjectId", "kind", "text", "source", "createdAt", "updatedAt",
-            "announced", "reminded", "acked", "points", "pointsMax", "need", "passed",
+            "announced", "reminded", "acked", "points", "pointsMax", "need", "passed", "finalPassed",
             "date", "time", "place", "format", "deadline", "note")
     return {k: entry.get(k) for k in keep if k in entry or k in ("id", "kind", "text")}
 
@@ -364,7 +373,7 @@ def for_assistant(app) -> list:
         sid = e.get("subjectId") or ""
         g = grouped.setdefault(sid, {"subjectId": sid, "subject": names.get(sid) or "", "facts": [], "grade": None, "exams": []})
         if e.get("kind") == "grade" and g["grade"] is None:
-            g["grade"] = {k: e.get(k) for k in ("id", "points", "pointsMax", "need", "passed")}
+            g["grade"] = {k: e.get(k) for k in ("id", "points", "pointsMax", "need", "passed", "finalPassed")}
         elif e.get("kind") == "exam":
             g["exams"].append({k: e.get(k) for k in ("id", "text", "date", "time", "place", "format", "deadline", "note")})
         elif e.get("kind") == "fact":
@@ -383,6 +392,8 @@ def grade_line(entry: dict) -> str:
         bits.append("сдал")
     elif entry.get("passed") is False:
         bits.append("не сдал")
+    if entry.get("finalPassed") is True:
+        bits.append("сдал окончательно")
     return ", ".join(bits) or "баллы"
 
 
@@ -424,12 +435,12 @@ def _blank(subject_id, kind, source) -> dict:
         "id": uuid.uuid4().hex[:12], "subjectId": subject_id, "kind": kind, "text": "",
         "source": source if source in SOURCES else "assistant", "createdAt": now, "updatedAt": now,
         "active": True, "announced": False, "reminded": False, "acked": False, "refs": [],
-        "points": None, "pointsMax": None, "need": "", "passed": None,
+        "points": None, "pointsMax": None, "need": "", "passed": None, "finalPassed": None,
         "date": "", "time": "", "place": "", "format": "", "deadline": "", "note": "",
     }
 
 
-def _apply_fields(entry: dict, fields: dict, today: date = None) -> str:
+def _apply_fields(entry: dict, fields: dict, today: date = None, updating: bool = False) -> str:
     kind = entry.get("kind")
     if kind == "fact":
         text = _clip(fields.get("text"), MAX_TEXT)
@@ -446,8 +457,14 @@ def _apply_fields(entry: dict, fields: dict, today: date = None) -> str:
             entry["need"] = _clip(fields.get("need"), 300)
         if "passed" in fields:
             entry["passed"] = _boolish(fields.get("passed"))
-        if entry.get("points") is None and not entry.get("need") and entry.get("passed") is None:
-            return "Для баллов укажи points, need или passed."
+        if "final_passed" in fields or "finalPassed" in fields:
+            raw = fields["final_passed"] if "final_passed" in fields else fields.get("finalPassed")
+            entry["finalPassed"] = _boolish(raw)
+        # finalPassed false сам по себе ничего не сообщает: «ещё нет» и так по умолчанию.
+        # Пустую новую запись не создаём. Правка может стереть баллы — шапка тогда пишет «баллы не указаны».
+        if (entry.get("points") is None and not entry.get("need") and entry.get("passed") is None
+                and entry.get("finalPassed") is not True and not updating):
+            return "Для баллов укажи points, need, passed или final_passed."
         entry["text"] = grade_line(entry)
         return ""
     if kind == "exam":
@@ -480,7 +497,8 @@ def _apply_fields(entry: dict, fields: dict, today: date = None) -> str:
 
 def _same_grade(a: dict, b: dict) -> bool:
     return (_num(a.get("points")) == _num(b.get("points")) and _num(a.get("pointsMax")) == _num(b.get("pointsMax"))
-            and _norm(a.get("need")) == _norm(b.get("need")) and a.get("passed") == b.get("passed"))
+            and _norm(a.get("need")) == _norm(b.get("need")) and a.get("passed") == b.get("passed")
+            and a.get("finalPassed") == b.get("finalPassed"))
 
 
 def _grade_changed(entry, fields) -> bool:
@@ -493,6 +511,9 @@ def _grade_changed(entry, fields) -> bool:
         draft["need"] = _clip(fields.get("need"), 300)
     if "passed" in fields:
         draft["passed"] = _boolish(fields.get("passed"))
+    if "final_passed" in fields or "finalPassed" in fields:
+        raw = fields["final_passed"] if "final_passed" in fields else fields.get("finalPassed")
+        draft["finalPassed"] = _boolish(raw)
     return not _same_grade(entry, draft)
 
 
@@ -590,7 +611,7 @@ def write_entry(app, fields: dict, source: str = "assistant", ref: str = "", tod
                 material = _exam_changed(current, fields, today)
             elif kind == "fact":
                 material = not similar(fields.get("text") or "", current.get("text") or "")
-        err = _apply_fields(current, fields, today)
+        err = _apply_fields(current, fields, today, updating=not created)
         if err:
             if created:
                 entries.pop()
@@ -716,9 +737,15 @@ def _guess_grade(text: str) -> dict:
         tail = re.search(r"для зачет[а-я]*\s+([^.]{0,80})", text or "", re.I)
         if tail:
             out["need"] = tail.group(1).strip(" .,")
-    if re.search(r"не\s+сдал|незачет|не\s+зачтено", low):
+    # «сдал окончательно» закрывает предмет и не является промежуточным passed.
+    low_pass = re.sub(r"не\s+сдал\s+окончательно|сдал\s+окончательно|окончательно\s+сдал", " ", low)
+    if re.search(r"не\s+сдал\s+окончательно|предмет\s+(?:ещ[её]\s+)?не\s+закрыт", low):
+        out["final_passed"] = False
+    elif re.search(r"сдал\s+окончательно|окончательно\s+сдал|предмет\s+закрыт|закрыл\s+предмет", low):
+        out["final_passed"] = True
+    if re.search(r"не\s+сдал|незачет|не\s+зачтено", low_pass):
         out["passed"] = False
-    elif re.search(r"\bсдал\b|зачтено|зачет\s+получен", low):
+    elif re.search(r"\bсдал\b|зачтено|зачет\s+получен", low_pass):
         out["passed"] = True
     return out
 
@@ -774,7 +801,7 @@ def pieces_from_item(item: dict, today: date = None) -> list:
     grade = _merge_dict(_guess_grade(text), grade_raw)
     exam = _merge_dict(_guess_exam(text, today), exam_raw)
     out = []
-    if any(grade.get(k) is not None and grade.get(k) != "" for k in ("points", "points_max", "need", "passed")):
+    if any(grade.get(k) is not None and grade.get(k) != "" for k in ("points", "points_max", "need", "passed", "final_passed")):
         out.append({"kind": "grade", **grade})
     exam_fields = {"kind": "exam", "text": exam.get("text") or "", "date": exam.get("date") or "",
                    "time": exam.get("time") or "", "place": exam.get("place") or "", "format": exam.get("format") or "",
@@ -788,8 +815,12 @@ def pieces_from_item(item: dict, today: date = None) -> list:
 
 def _piece_line(piece: dict) -> str:
     if piece.get("kind") == "grade":
+        final = None
+        if "final_passed" in piece or "finalPassed" in piece:
+            final = _boolish(piece["final_passed"] if "final_passed" in piece else piece.get("finalPassed"))
         return grade_line({"points": _num(piece.get("points")), "pointsMax": _num(piece.get("points_max", piece.get("pointsMax"))),
-                           "need": piece.get("need") or "", "passed": _boolish(piece.get("passed")) if "passed" in piece else None})
+                           "need": piece.get("need") or "", "passed": _boolish(piece.get("passed")) if "passed" in piece else None,
+                           "finalPassed": final})
     if piece.get("kind") == "exam":
         return exam_line(piece)
     return str(piece.get("text") or "")
