@@ -101,11 +101,24 @@ class PlanUnitTest(unittest.TestCase):
         self.assertTrue(r["ok"], r)
         self.assertEqual(plan_skill.execute("plan_list", {"status": "scheduled"}, {})["tasks"][0]["repeat_ru"], "каждую неделю")
         self.assertTrue(plan_skill.execute("plan_cancel", {"id": a}, {})["ok"])
-        self.assertIn("error", plan_skill.execute("plan_cancel", {"id": a}, {}))
+        again = plan_skill.execute("plan_cancel", {"id": a}, {})
+        self.assertIn("error", again)
+        self.assertIn("уже в статусе", again["error"])
         self.assertEqual(plan_skill.claim_due(plan_skill.now_msk() + timedelta(days=1)), [])
         self.assertEqual(plan_skill.list_tasks()[0]["status"], "cancelled")
         plan_skill.delete(a)
         self.assertEqual(plan_skill.summary()["total"], 0)
+
+    def test_cancel_running_is_forbidden_and_empty_args_are_clear(self):
+        import ai_diag
+        a = plan_skill.create({"kind": "remind", "text": "x", "title": "Бег", "in_minutes": 1})["id"]
+        plan_skill.claim_due(plan_skill.now_msk() + timedelta(minutes=2))
+        err = plan_skill.execute("plan_cancel", {"id": a}, {})
+        self.assertIn("запрещена", err["error"])
+        self.assertEqual(ai_diag.classify_error(err), "forbidden")
+        empty = plan_skill.execute("plan_cancel", {}, {})
+        self.assertEqual(ai_diag.classify_error(empty), "bad_args")
+        self.assertIn("plan_list", empty["error"])
 
     def test_run_now_and_switch(self):
         a = plan_skill.create({"kind": "remind", "text": "x", "in_minutes": 600})["id"]
@@ -114,6 +127,12 @@ class PlanUnitTest(unittest.TestCase):
         self.assertIn("выключен", plan_skill.execute("plan_list", {}, {"plan": False})["error"])
         self.assertEqual(plan_skill.voice_payload({"plan": False}), {"tools": [], "prompt": ""})
         self.assertIn("plan_create", plan_skill.prompt_section({}))
+
+    def test_prompt_section_has_no_embedded_clock(self):
+        import re
+        section = plan_skill.prompt_section({})
+        self.assertTrue(section)
+        self.assertIsNone(re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", section))
 
     def test_unattended_cannot_schedule(self):
         r = plan_skill.execute("plan_create", {"kind": "remind", "text": "x", "in_minutes": 5}, {}, None, True)

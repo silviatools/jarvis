@@ -51,13 +51,19 @@ SKILLS = [{'id': 'web_browse', 'title': 'Сайты на моём ПК', 'risk':
            'tools': ['browse_start', 'browse_status', 'browse_tabs', 'browse_screenshot', 'browse_reply', 'browse_continue', 'browse_stop']}]
 TOOLS = [
     {'name': 'browse_start', 'description': 'Открыть сайт в СВОЕЙ новой вкладке Chrome на ПК и выполнить задание по скриншотам. '
+     'Обязательно: task (что сделать) и адрес сайта — поле url (https://…) либо http(s) внутри task, либо tab своей вкладки без нового адреса. '
      'Вкладка открывается в фоне и не трогает другие вкладки пользователя (лекция, видео). Сразу уходит в фон и возвращает background:true с id задания и вкладки: '
      'ответь, что сайт смотрится в фоне, и закончи ход. Не вызывай browse_status в этом ходе. Итог и вопросы придут отдельными сообщениями. '
      'max_actions — лимит действий, только если пользователь просит больше обычного (не выше настройки). '
      'tab — id своей вкладки, чтобы продолжить в ней, а не открывать новую. foreground:true — только если просят показать вкладку.',
      'input_schema': {'type': 'object', 'properties': {
-         'task': {'type': 'string'}, 'url': {'type': 'string'}, 'max_actions': {'type': 'integer'},
-         'name': {'type': 'string'}, 'tab': {'type': 'string'}, 'foreground': {'type': 'boolean'}}, 'required': ['task']}},
+         'task': {'type': 'string', 'description': 'Что сделать на сайте (обязательно). Если адреса нет в url/tab — впиши https://… прямо в текст.'},
+         'url': {'type': 'string', 'description': 'Адрес страницы http:// или https://. Нужен для новой вкладки, если в task нет ссылки и не указан tab.'},
+         'max_actions': {'type': 'integer', 'description': 'Лимит действий; целое число. Только если просят дольше обычного.'},
+         'name': {'type': 'string', 'description': 'Короткое имя вкладки.'},
+         'tab': {'type': 'string', 'description': 'Id своей вкладки из browse_tabs — продолжить в ней без нового url.'},
+         'foreground': {'type': 'boolean', 'description': 'true только если просят показать вкладку пользователю.'}},
+      'required': ['task']}},
     {'name': 'browse_status', 'description': 'Состояние фоновых заданий по сайтам: id, вкладка, шаг из лимита, адрес, вопрос, ответ или причина остановки. '
      'id — одно задание. Вызывай, когда спрашивают, как идёт или чем закончилось. Повторять в том же ходе не нужно.',
      'input_schema': {'type': 'object', 'properties': {'id': {'type': 'string'}}}},
@@ -901,18 +907,28 @@ def _start_tool(inp, decide, enabled, notify, chat_id, env):
     cfg = (env.get('cfg') or (lambda: config(None)))()
     task = inp.get('task')
     if not isinstance(task, str) or not task.strip() or len(task) > 2000:
-        return {'ok': False, 'error': 'Опишите задание для сайта.'}
+        return {'ok': False, 'error': 'Нужно указать task — текст задания для сайта.',
+                'hint': 'Пример: task="Найди цену", url="https://kontur.ru/".'}
     ident = inp.get('tab') if isinstance(inp.get('tab'), str) and inp.get('tab').strip() else ''
+    # Частые алиасы модели вместо url.
+    raw_url = inp.get('url')
+    if not raw_url:
+        for key in ('link', 'site', 'address', 'href', 'page'):
+            if isinstance(inp.get(key), str) and inp.get(key).strip():
+                raw_url = inp.get(key)
+                break
     url = None
-    if inp.get('url'):
+    if raw_url:
         try:
-            url = clean_url(inp.get('url'))
+            url = clean_url(raw_url)
         except ValueError as exc:
-            return {'ok': False, 'error': str(exc)}
+            return {'ok': False, 'error': str(exc),
+                    'hint': 'url должен начинаться с http:// или https://, либо продолжай через tab.'}
     elif not ident:
         url = _url_from_task(task)
     if not url and not ident:
-        return {'ok': False, 'error': 'В задании нужен адрес сайта, например https://kontur.ru/.'}
+        return {'ok': False, 'error': 'Нужно указать url сайта (https://…) или tab своей вкладки.',
+                'hint': 'Новая вкладка: task + url. Продолжение: task + tab из browse_tabs. Ссылку можно вписать и в task.'}
     if chat_id is None:
         return {'ok': False, 'error': 'Нужен личный чат с ботом в Telegram: туда придёт вопрос и результат.'}
     requested, problem = _int_arg(inp.get('max_actions'), 1, 10 ** 6, 'max_actions')

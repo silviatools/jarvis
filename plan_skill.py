@@ -76,8 +76,14 @@ TOOLS = [
          "title": _S, "text": _S, "when": _S, "in_minutes": {"type": "number"},
          "repeat": {**_S, "enum": list(REPEATS)}, "report": {"type": "boolean"}}, "required": []}},
     {"name": "plan_cancel",
-     "description": "Отменить плановую задачу (она останется в списке со статусом «отменена»). Указывай id или часть названия.",
-     "input_schema": {"type": "object", "properties": {"id": _S, "title_match": _S}, "required": []}},
+     "description": ("Отменить одну ожидающую плановую задачу (статус станет «отменена»). "
+                     "Обязательно передай id из plan_list ИЛИ title_match (часть названия). "
+                     "Сначала plan_list, если id неизвестен. Нельзя отменить задачу, которая уже выполняется. "
+                     "Не подбирай id наугад и не вызывай инструмент пачкой."),
+     "input_schema": {"type": "object", "properties": {
+         "id": {**_S, "description": "Точный id из plan_list (предпочтительно)."},
+         "title_match": {**_S, "description": "Часть названия, если id неизвестен. Если совпадений несколько — уточни id."},
+     }, "required": []}},
 ]
 TOOL_NAMES = {t["name"] for t in TOOLS}
 _missing = [t for s in SKILLS for t in s["tools"] if t not in TOOL_NAMES]
@@ -102,15 +108,17 @@ def now_msk() -> datetime:
 def prompt_section(state=None) -> str:
     if not skill_on(state):
         return ""
+    # Время не вшиваем сюда: оно в динамическом хвосте промпта (СЕГОДНЯ), иначе sys_hash/prefix пляшут каждую минуту.
     return (
-        "12. ПЛАНИРОВАНИЕ (plan_create / plan_list / plan_update / plan_cancel). Сейчас " + now_msk().strftime("%Y-%m-%d %H:%M")
-        + " МСК. «Напомни …» по умолчанию → plan_create(kind=remind): в срок бот пришлёт текст в чат; отчёт не нужен. "
+        "12. ПЛАНИРОВАНИЕ (plan_create / plan_list / plan_update / plan_cancel). Текущие дата и время — в блоке СЕГОДНЯ выше. "
+        "«Напомни …» по умолчанию → plan_create(kind=remind): в срок бот пришлёт текст в чат; отчёт не нужен. "
         "Apple Напоминание (reminders_create) — только если пользователь прямо сказал «в Напоминания» / «в Apple» / «на айфон». "
         "«Сделай/проверь/собери … завтра/в пятницу/каждый день» → plan_create(kind=task, text=самодостаточная инструкция): "
         "в срок ты выполнишь её сам, БЕЗ пользователя — подтверждений получить будет нельзя, поэтому действия, требующие «да», "
         "ты тогда не выполнишь, а лишь опишешь. ОБЯЗАТЕЛЬНО перед постановкой поручения спроси: «Отчитаться о выполнении в чат?» — "
         "и передай report по ответу (напоминанию вопрос не нужен). Время называй пользователю по-человечески и подтверди, "
-        "что поставил (что, когда, повтор, отчёт). Список и статусы — plan_list; отмена — plan_cancel. "
+        "что поставил (что, когда, повтор, отчёт). Список и статусы — plan_list; отмена — plan_cancel(id или title_match). "
+        "Не вызывай plan_cancel пачкой наугад: сначала plan_list, потом один вызов с точным id. "
         "Все плановые задачи видны в Настройки → Ассистент → «Плановые задачи».\n\n"
     )
 
@@ -232,18 +240,35 @@ def create(inp: dict, chat_id=None, source="bot") -> dict:
             "repeat": REPEAT_RU[repeat], **({"report": report} if kind == "task" else {})}
 
 
+STATUS_RU = {"scheduled": "ожидает", "running": "выполняется", "done": "выполнена", "failed": "ошибка",
+             "cancelled": "отменена", "missed": "пропущена"}
+
+
 def _find(tasks, inp, only_active=False):
     tid = str(inp.get("id") or "").strip()
-    q = str(inp.get("title_match") or "").strip().lower()
+    q = str(inp.get("title_match") or inp.get("title") or "").strip().lower()
     pool = [t for t in tasks if not only_active or t["status"] in ("scheduled", "running")]
     if tid:
         hit = [t for t in pool if t["id"] == tid]
     elif q:
         hit = [t for t in pool if q in (t["title"] or "").lower()]
     else:
-        raise PlanError("Укажите id или часть названия задачи.")
+        raise PlanError("Нужно указать id или title_match (часть названия). Сначала plan_list.")
     if not hit:
-        raise PlanError("Задача не найдена. Список — plan_list.")
+        # Ищем среди всех статусов — чтобы модель не крутила отмену уже завершённой задачи.
+        if tid:
+            any_hit = [t for t in tasks if t["id"] == tid]
+        else:
+            any_hit = [t for t in tasks if q in (t["title"] or "").lower()]
+        if len(any_hit) == 1:
+            t = any_hit[0]
+            st = STATUS_RU.get(t["status"], t["status"])
+            raise PlanError(f"Задача «{t['title']}» ({t['id']}) уже в статусе «{st}» — отменять нечего. Активные — plan_list.")
+        if len(any_hit) > 1:
+            raise PlanError("Подходит несколько завершённых/неактивных: "
+                            + "; ".join(f"«{t['title']}» ({t['id']}, {STATUS_RU.get(t['status'], t['status'])})" for t in any_hit[:6])
+                            + ". Для отмены нужна ожидающая задача — plan_list(status=scheduled).")
+        raise PlanError("Задача не найдена. Сначала plan_list, потом plan_cancel с точным id.")
     if len(hit) > 1:
         raise PlanError("Подходит несколько: " + "; ".join(f"«{t['title']}» ({t['id']}, {t['run_at']})" for t in hit[:6])
                         + ". Уточните или укажите id.")
@@ -255,7 +280,8 @@ def cancel(inp: dict) -> dict:
         tasks = _load()
         t = _find(tasks, inp, only_active=True)
         if t["status"] == "running":
-            raise PlanError("Задача выполняется прямо сейчас — дождитесь результата.")
+            raise PlanError("Отмена запрещена: задача «" + t["title"] + "» сейчас выполняется. "
+                            "Не вызывай plan_cancel снова — дождись результата или посмотри статус в plan_list.")
         t.update(status="cancelled", finished_at=_stamp())
         _save(tasks)
     return {"ok": True, "id": t["id"], "title": t["title"], "status": "cancelled"}

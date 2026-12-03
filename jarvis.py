@@ -6089,13 +6089,100 @@ def log_checklist_answer(app: dict, date: str, field_id: str, option: str) -> di
     return {"ok": True}
 
 
+# Мягкий потолок ответа get_data: цикл всё равно режет по resultMaxChars (30k), но ужатый ответ
+# дешевле на следующих шагах. Полные файлы/вложения этим путём не ходят.
+_GET_DATA_SOFT_CHARS = 16000
+
+
+def _limit_lists(value, limit: int):
+    """Оставляет хвост у списков (свежие записи обычно в конце)."""
+    if isinstance(value, list):
+        return value[-limit:]
+    if isinstance(value, dict):
+        return {k: _limit_lists(v, limit) for k, v in value.items()}
+    return value
+
+
+def _summarize_value(value, depth=0):
+    """Краткое резюме без полных журналов: счётчики и короткие подписи."""
+    if isinstance(value, list):
+        sample = []
+        for item in value[:8]:
+            if isinstance(item, dict):
+                label = item.get("title") or item.get("name") or item.get("text") or item.get("id") or item.get("date")
+                sample.append(str(label)[:80] if label is not None else "{…}")
+            else:
+                sample.append(str(item)[:80])
+        out = {"count": len(value), "sample": sample}
+        if len(value) > 8:
+            out["note"] = f"показаны 8 из {len(value)}"
+        return out
+    if isinstance(value, dict) and depth < 2:
+        return {k: _summarize_value(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)[:120]
+
+
+def _pack_get_data(domain: str, data, soft: int = None):
+    """Под лимитом возвращает данные как раньше (list/dict). Сверх — ужимает и оборачивает."""
+    soft = _GET_DATA_SOFT_CHARS if soft is None else soft
+    raw = json.dumps(data, ensure_ascii=False, default=str)
+    if len(raw) <= soft:
+        return data
+    trimmed = _limit_lists(data, 40)
+    raw2 = json.dumps(trimmed, ensure_ascii=False, default=str)
+    if len(raw2) <= soft:
+        if isinstance(trimmed, dict):
+            return {**trimmed, "truncated": True, "orig_chars": len(raw),
+                    "hint": "Ответ ужат по размеру. Для обзора — summary:true; для подраздела — section; меньше строк — limit."}
+        return {"domain": domain, "data": trimmed, "truncated": True, "orig_chars": len(raw),
+                "hint": "Ответ ужат по размеру. Для обзора — summary:true; меньше строк — limit."}
+    return {"domain": domain, "summary": True, "truncated": True, "orig_chars": len(raw),
+            "data": _summarize_value(data),
+            "hint": "Полные данные слишком большие. Вызови get_data с summary:true или section/limit по нужному куску."}
+
+
+def _assistant_get_data(app: dict, inp: dict) -> dict:
+    domain = inp.get("domain")
+    entry = ASSISTANT_DATA_DOMAINS.get(domain)
+    if not entry:
+        return {"error": "unknown_domain"}
+    data = entry[1](app)
+    section = str(inp.get("section") or "").strip()
+    if section:
+        if not isinstance(data, dict):
+            return {"error": "unknown_section", "sections": [], "hint": "У этого раздела нет подразделов-ключей."}
+        if section not in data:
+            return {"error": "unknown_section", "sections": list(data.keys())}
+        data = {section: data[section]}
+    limit = inp.get("limit")
+    if isinstance(limit, (int, float)) and not isinstance(limit, bool):
+        data = _limit_lists(data, max(1, min(200, int(limit))))
+    if inp.get("summary") is True:
+        return {"domain": domain, "summary": True, "data": _summarize_value(data)}
+    return _pack_get_data(domain, data)
+
+
 ASSISTANT_TOOLS = [
     {
         "name": "get_data",
-        "description": "Прочитать актуальные данные пользователя из одного раздела приложения. Вызывай перед тем как отвечать на вопрос по конкретному разделу — не отвечай по памяти.",
+        "description": ("Прочитать актуальные данные пользователя из одного раздела. Перед ответом по разделу — всегда этот инструмент, не по памяти. "
+                        "Большие разделы (budget, meals, health, planner, camping, gym) по умолчанию могут вернуться ужатыми: "
+                        "для обзора передай summary:true; для одного подраздела dict — section (ключ из ответа); "
+                        "limit — сколько последних элементов списков оставить."),
         "input_schema": {
             "type": "object",
-            "properties": {"domain": {"type": "string", "enum": list(ASSISTANT_DATA_DOMAINS.keys())}},
+            "properties": {
+                "domain": {"type": "string", "enum": list(ASSISTANT_DATA_DOMAINS.keys()),
+                           "description": "Раздел приложения."},
+                "summary": {"type": "boolean",
+                            "description": "true — краткое резюме: счётчики и короткие подписи, без полных журналов."},
+                "section": {"type": "string",
+                            "description": "Ключ подраздела, если домен возвращает объект (например expenses у budget)."},
+                "limit": {"type": "integer",
+                          "description": "Сколько последних элементов оставить в каждом списке (1–200)."},
+            },
             "required": ["domain"],
         },
     },
@@ -6820,9 +6907,14 @@ def _prompt_pieces(app: dict = None, with_tg: bool = False) -> dict:
         "Отвечай кратко и по-русски, без JSON.\n\n"
         + (tg_bot.PROMPT_SECTION if tg_bot else "Разметку (markdown, HTML) не используй — сообщение уходит как есть.\n\n")
     )
+    # Время сюда (в динамический хвост при split=True): иначе минуты в секциях навыков ломают sys_hash/prefix.
+    try:
+        now_clock = plan_skill.now_msk().strftime("%H:%M") if plan_skill else datetime.now(MSK).strftime("%H:%M")
+    except Exception:
+        now_clock = datetime.now(MSK).strftime("%H:%M")
     date_block = (
-        f"СЕГОДНЯ: {today.isoformat()}, {weekday_str}. Используй эту дату и день недели как факт — не вычисляй "
-        "день недели сам по числу, он уже дан.\n\n"
+        f"СЕГОДНЯ: {today.isoformat()}, {weekday_str}, сейчас {now_clock} МСК. Используй эти дату, день недели и время "
+        "как факт — не вычисляй день недели сам по числу, он уже дан.\n\n"
     )
     items = (
         "У тебя есть инструменты, покрывающие весь проект — всё то же самое, что пользователь делает руками:\n\n"
@@ -7056,7 +7148,11 @@ def _guest_prompt(role: str, split: bool):
     chat = tg_bot.get_ctx().chat_id if tg_bot and tg_bot.get_ctx() else None
     who = (tg_access.get_user(chat) or {}).get("name") or "гость"
     today = today_msk()
-    date = f"СЕГОДНЯ: {today.isoformat()}, {WEEKDAYS_RU_NOMINATIVE[today.weekday()]}.\n\n"
+    try:
+        clock = plan_skill.now_msk().strftime("%H:%M") if plan_skill else datetime.now(MSK).strftime("%H:%M")
+    except Exception:
+        clock = datetime.now(MSK).strftime("%H:%M")
+    date = f"СЕГОДНЯ: {today.isoformat()}, {WEEKDAYS_RU_NOMINATIVE[today.weekday()]}, сейчас {clock} МСК.\n\n"
     head = ("Ты Джарвис — личный ассистент владельца приложения, отвечаешь в Telegram. Сейчас с тобой говорит другой человек "
             f"({who}), НЕ владелец. Отвечай кратко, вежливо и по-русски. "
             "Разметка Telegram HTML: <b>жирный</b>, <i>курсив</i>, <code>моно</code>; markdown не работает.\n\n")
@@ -7273,10 +7369,7 @@ def execute_assistant_tool(name: str, inp: dict, app: dict, site_url: str, with_
             date=inp.get("date") or "", date_from=inp.get("date_from") or "", date_to=inp.get("date_to") or "",
         )
     if name == "get_data":
-        entry = ASSISTANT_DATA_DOMAINS.get(inp.get("domain"))
-        if not entry:
-            return {"error": "unknown_domain"}
-        return entry[1](app)
+        return _assistant_get_data(app, inp)
     if name == "navigate":
         entry = ASSISTANT_NAV_TARGETS.get(inp.get("target"))
         if not entry:
@@ -7586,6 +7679,19 @@ def _error_hint(name: str, inp: dict, output: dict, app: dict, tool_names: set, 
         return "Такого инструмента нет. Используй только инструменты из списка этого запроса."
     if err.startswith("внутренняя ошибка"):
         return "Проверь аргументы по схеме инструмента (обязательные поля, типы). Тот же вызов повторять не нужно."
+    if name == "plan_cancel":
+        if "запрещена" in err or "выполняется" in err:
+            return "Не вызывай plan_cancel повторно для этой задачи. Дождись результата или plan_list."
+        if "не найдена" in err or "уже в статусе" in err or "Нужно указать" in err:
+            return "Сначала plan_list (status=scheduled), возьми точный id одной задачи и вызови plan_cancel один раз."
+    if name == "browse_start" and ("адрес" in err.lower() or "url" in err.lower() or "http" in err.lower()):
+        return "Передай url: «https://…» (или tab своей вкладки). В task — что сделать на сайте."
+    if name.startswith("max_") and ("ограничил" in err or "подождите" in err.lower()):
+        return "MAX ограничил частоту. Не повторяй тот же max_read_messages сразу — сделай паузу или возьми другой чат."
+    if name == "get_data" and (output.get("truncated") or "ужат" in err.lower()):
+        return "Сузь чтение: summary:true, section=<ключ подраздела> или limit=N."
+    if err == "unknown_section":
+        return "section — один из ключей: " + ", ".join(str(x) for x in (output.get("sections") or [])[:40]) + "."
     return ""
 
 

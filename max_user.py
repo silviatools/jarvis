@@ -718,7 +718,7 @@ def _guard(key: str, producer):
                 if isinstance(data, dict):
                     data["stale"] = True
                 return data
-            raise MaxError("MAX временно ограничил запросы к этому чату.")
+            raise MaxError("MAX временно ограничил запросы к этому чату — подождите и не повторяйте сразу.")
         try:
             data = producer()
         except MaxError as e:
@@ -730,7 +730,7 @@ def _guard(key: str, producer):
                     if isinstance(cached, dict):
                         cached["stale"] = True
                     return cached
-                raise MaxError("MAX временно ограничил запросы к этому чату.")
+                raise MaxError("MAX временно ограничил запросы к этому чату — подождите и не повторяйте сразу.")
             _close_client()
             raise
         _cache[key] = (now, copy.deepcopy(data))
