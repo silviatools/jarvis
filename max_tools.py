@@ -43,11 +43,14 @@ TOOLS = [
      "description": "Карточка одного чата MAX по id или точному названию. Только если пользователь просит MAX или это учебный чат из папки «Учеба».",
      "input_schema": {"type": "object", "properties": {"peer": {"type": "string"}}, "required": ["peer"]}},
     {"name": "max_read_messages",
-     "description": ("История чата MAX. peer — id или название. from/to — YYYY-MM-DD, московское время. "
-                     "Только по явной просьбе про MAX/Макс или для чата из учебной папки «Учеба»."),
+     "description": ("История чата MAX. peer — точный id из max_list_dialogs/max_search_messages (предпочтительно) или уникальное название. "
+                     "from/to — YYYY-MM-DD, московское время. Только по явной просьбе про MAX/Макс или для чата из учебной папки «Учеба». "
+                     "Если ответ «ограничил запросы» — не повторяй сразу тот же вызов."),
      "input_schema": {"type": "object", "properties": {
-         "peer": {"type": "string"}, "limit": {"type": "integer"},
-         "from": {"type": "string"}, "to": {"type": "string"}}, "required": ["peer"]}},
+         "peer": {"type": "string", "description": "Id чата MAX или его точное название."},
+         "limit": {"type": "integer", "description": "Сколько последних сообщений (по умолчанию 30)."},
+         "from": {"type": "string", "description": "Начало периода YYYY-MM-DD."},
+         "to": {"type": "string", "description": "Конец периода YYYY-MM-DD."}}, "required": ["peer"]}},
     {"name": "max_search_messages",
      "description": ("Поиск по тексту в MAX. По умолчанию не используй — переписку ищи в Telegram. "
                      "Вызывай, только если пользователь сказал MAX/Макс, либо это учебные чаты: тогда folder=\"Учеба\" "
