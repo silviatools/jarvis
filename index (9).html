@@ -1112,7 +1112,18 @@
   .st-chip.on .st-dot-pulse { background: #fff; }
   @keyframes stDot { 0% { box-shadow: 0 0 0 0 rgba(239,68,68,.6); } 100% { box-shadow: 0 0 0 7px rgba(239,68,68,0); } }
 
-  .st-subjbar { display: flex; gap: 6px; overflow-x: auto; margin: 0 -4px 10px; padding: 2px 4px; scrollbar-width: none; }
+  .st-subjwrap { margin: 0 0 10px; }
+  .st-subj-toggle {
+    display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+    padding: 5px 10px; border-radius: 999px; white-space: nowrap;
+    font-size: 12.5px; font-weight: 600; color: var(--text-muted);
+    background: var(--surface); border: 1px solid var(--border);
+  }
+  .st-subj-toggle .st-subj-filter { color: var(--text); font-weight: 650; }
+  .st-subj-toggle .st-subj-filter::before { content: '·'; margin-right: 6px; color: var(--text-subtle); font-weight: 500; }
+  .st-subj-chev { display: inline-flex; transition: transform .2s; }
+  .st-subj-toggle.on .st-subj-chev { transform: rotate(180deg); }
+  .st-subjbar { display: flex; gap: 6px; overflow-x: auto; margin: 8px -4px 0; padding: 2px 4px; scrollbar-width: none; }
   .st-subjbar::-webkit-scrollbar { display: none; }
   .st-subjpill {
     display: flex; align-items: center; gap: 5px; white-space: nowrap; padding: 5px 10px 5px 8px; border-radius: 10px;
@@ -1518,7 +1529,8 @@
     .st-search button { display: flex; color: var(--text-subtle); padding: 2px; }
     .st-chips { justify-content: center; flex-wrap: wrap; overflow: visible; margin-bottom: 12px; }
     .st-gradebar { justify-content: center; }
-    .st-subjbar { justify-content: center; flex-wrap: wrap; overflow: visible; margin-bottom: 18px; }
+    .st-subjwrap { display: flex; flex-direction: column; align-items: center; margin-bottom: 18px; }
+    .st-subjbar { justify-content: center; flex-wrap: wrap; overflow: visible; width: 100%; margin: 8px 0 0; }
 
     .st-board::before, .st-board::after { content: ''; margin: auto; }   /* центр, пока колонки помещаются; иначе обычная прокрутка */
     .st-col { flex: 1 1 280px; min-width: 262px; max-width: 440px; }
@@ -45403,6 +45415,13 @@ function studyFormatPoints(n) {
   if (n == null) return '';
   return n === Math.trunc(n) ? String(Math.trunc(n)) : String(n);
 }
+function studySubjectCount(n) {
+  const n10 = Math.abs(n) % 10, n100 = Math.abs(n) % 100;
+  const word = (n10 === 1 && n100 !== 11) ? 'предмет'
+    : (n10 >= 2 && n10 <= 4 && (n100 < 12 || n100 > 14)) ? 'предмета'
+    : 'предметов';
+  return n + ' ' + word;
+}
 // Пустые баллы не попадают ни в «меньше 50», ни в «50 и больше». Ровно 50 — во втором.
 // «ещё нет» — finalPassed не true (нет отметки тоже). Оба фильтра сразу — И.
 function studyGradeMatch(grade, pointsFilter, passFilter) {
@@ -45592,6 +45611,7 @@ function StudyView({ data, setData, onBack }) {
   const [journalFor, setJournalFor] = useState(null);
   const [pointsFilter, setPointsFilter] = useState(''); // '' | lt | gte
   const [passFilter, setPassFilter] = useState(''); // '' | yes | no
+  const [subjOpen, setSubjOpen] = useState(false); // полоса предметов: не запоминаем
   const boardRef = useRef(null);
   const reloadJournals = () => fetch('/api/study/journals').then(r => (r.ok ? r.json() : { entries: [] })).then(j => setJournals(j.entries || [])).catch(() => {});
   useEffect(() => { reloadJournals(); }, []);
@@ -45819,6 +45839,7 @@ function StudyView({ data, setData, onBack }) {
     );
   }
 
+  const shownSubjects = subjects.filter(s => subjectMatchesGrade(s.id));
   const chips = [
     { id: 'over', label: 'Просрочено', n: stats.over, tone: 'over' },
     { id: 'today', label: 'Сегодня', n: stats.today + stats.over, tone: 'today' },
@@ -45882,26 +45903,42 @@ function StudyView({ data, setData, onBack }) {
         {gradeOn && <button type="button" className="st-chip-clear" data-testid="study-filter-reset" onClick={() => { setPointsFilter(''); setPassFilter(''); }}>Сбросить</button>}
       </div>
 
-      {/* Полоса предметов: быстрый переход к столбцу */}
-      <div className="st-subjbar">
-        {subjects.filter(s => subjectMatchesGrade(s.id)).map((s, i) => {
-          const n = active.filter(t => t.subjectId === s.id && matches(t)).length;
-          return (
-            <span key={s.id} style={{ display: 'contents' }}>
-              <button
-                className={`st-subjpill ${view === 'board' && i === activeCol ? 'on' : ''}`}
-                style={{ '--c': s.color }}
-                data-testid={`study-pill-${s.id}`}
-                onClick={() => jumpTo(i)}
-              >
-                <span>{s.emoji || '📘'}</span>{s.name}{n > 0 && <i>{n}</i>}
-              </button>
-              {journals.some(e => e.subjectId === s.id) && (
-                <button className="st-subjpill" style={{ '--c': s.color }} title={`Журнал: ${s.name}`} onClick={() => setJournalFor(s)}>📖</button>
-              )}
-            </span>
-          );
-        })}
+      {/* Полоса предметов свёрнута: одна строка, фильтры баллов остаются выше. */}
+      <div className="st-subjwrap">
+        <button
+          type="button"
+          className={`st-subj-toggle ${subjOpen ? 'on' : ''}`}
+          data-testid="study-subjects-toggle"
+          aria-expanded={subjOpen}
+          title={subjOpen ? 'Свернуть предметы' : 'Показать предметы'}
+          onClick={() => setSubjOpen(v => !v)}
+        >
+          <span data-testid="study-subjects-count">{gradeOn ? `${studySubjectCount(shownSubjects.length)} из ${subjects.length}` : studySubjectCount(shownSubjects.length)}</span>
+          {gradeOn && <span className="st-subj-filter" data-testid="study-subjects-filter">фильтр активен</span>}
+          <span className="st-subj-chev" aria-hidden="true"><Icon name="chevronDown" size={14} /></span>
+        </button>
+        {subjOpen && (
+          <div className="st-subjbar" id="study-subjects-list" data-testid="study-subjects-list">
+            {shownSubjects.map((s, i) => {
+              const n = active.filter(t => t.subjectId === s.id && matches(t)).length;
+              return (
+                <span key={s.id} style={{ display: 'contents' }}>
+                  <button
+                    className={`st-subjpill ${view === 'board' && i === activeCol ? 'on' : ''}`}
+                    style={{ '--c': s.color }}
+                    data-testid={`study-pill-${s.id}`}
+                    onClick={() => jumpTo(i)}
+                  >
+                    <span>{s.emoji || '📘'}</span>{s.name}{n > 0 && <i>{n}</i>}
+                  </button>
+                  {journals.some(e => e.subjectId === s.id) && (
+                    <button className="st-subjpill" style={{ '--c': s.color }} title={`Журнал: ${s.name}`} onClick={() => setJournalFor(s)}>📖</button>
+                  )}
+                </span>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {view === 'board' ? (
