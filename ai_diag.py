@@ -88,7 +88,7 @@ _CLASSES = [
     ("rate_limit", r"лимит|quota|\brate\b|слишком част|подождите|ограничил"),
     ("timeout", r"timeout|timed out|таймаут|не ответил"),
     ("network", r"связи|connection|network|HTTP \d|status \d|сервер|\bapi\b"),
-    ("too_large", r"слишком больш|too large|больше \d+ ?(мб|mb|кб|kb)"),
+    ("too_large", r"^too_large$|слишком больш|too large|больше \d+ ?(мб|mb|кб|kb)"),
 ]
 _CLASS_RE = [(n, re.compile(p, re.I)) for n, p in _CLASSES]
 TRANSIENT = {"timeout", "network", "rate_limit", "exception"}

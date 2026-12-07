@@ -6435,30 +6435,41 @@ ASSISTANT_TOOLS = [
 
 STUDY_FILE_TOOLS = [
     {"name": "study_attach_file",
-     "description": "Создать файл и ПОЛОЖИТЬ ЕГО В ЗАДАНИЕ раздела «Учёба» (вложение, видно на сайте в карточке задания). "
-                    "Задание — по task_id (из get_data study) либо по названиям: subject + task_title (допустимы падежи: "
-                    "«менеджменту»). Если задания нет — create_if_missing:true создаст его. Формат — по расширению filename: "
-                    "docx, pdf, pptx из content в markdown (заголовки #, списки, таблицы |a|b|, **жирный**; в pptx новый слайд "
-                    "— на «# »/«## » или «---»); xlsx — sheets [{name, rows}] или content-таблица; txt/md/csv/json/html — "
-                    "content как есть. Файл, который пользователь только что прислал в чат, — use_received_file (часть имени "
-                    "или «last»). send_to_chat:true — заодно прислать копию пользователю в чат.",
+     "description": "Создать файл (через file_tools: docx/xlsx/pptx/pdf/txt…) и ПОЛОЖИТЬ его вложением в задание «Учёбы». "
+                    "«Сделай PDF/файл, пришли и добавь в задание»: 1) get_data(study) — возьми task_id; 2) собери файл "
+                    "(filename + content/sheets или tg_send_file); 3) отправь в Telegram (tg_send_file или send_to_chat:true); "
+                    "4) study_attach_file с task_id и тем же filename+content (или use_received_file, если файл прислал пользователь). "
+                    "Не вызывай attach до создания файла и без содержимого. Задание — по task_id (предпочтительно) либо "
+                    "subject + task_title (падежи ок: «менеджменту»): один кандидат — ок; несколько — needs_clarification "
+                    "со списком id/названий (спроси и остановись); ноль — not_found. Нет задания — create_if_missing:true. "
+                    "Формат — по расширению filename: docx/pdf/pptx из content-markdown (#, списки, |a|b|, **жирный**; "
+                    "в pptx слайд на «# »/«## » или «---»); xlsx — sheets или content-таблица; txt/md/csv/json/html — как есть.",
      "input_schema": {"type": "object", "properties": {
-         "task_id": {"type": "string"}, "subject": {"type": "string"}, "task_title": {"type": "string"},
-         "create_if_missing": {"type": "boolean"},
-         "filename": {"type": "string", "description": "имя с расширением, например «Ответы_менеджмент.docx»"},
-         "content": {"type": "string"},
+         "task_id": {"type": "string", "description": "id задания из get_data(study) / списка кандидатов — предпочтительный способ"},
+         "assignment_id": {"type": "string", "description": "синоним task_id"},
+         "subject": {"type": "string", "description": "название предмета, если нет task_id; один точный/нечёткий матч"},
+         "task_title": {"type": "string", "description": "название задания при поиске по subject; при нескольких совпадениях вернётся needs_clarification"},
+         "create_if_missing": {"type": "boolean", "description": "если задания с таким task_title нет — создать"},
+         "filename": {"type": "string", "description": "имя с расширением, например «Ответы_менеджмент.pdf» — нужно до attach"},
+         "content": {"type": "string", "description": "полное содержимое файла (markdown/текст); без content/sheets/use_received_file/content_base64 attach нельзя"},
          "sheets": {"type": "array", "items": {"type": "object", "properties": {
              "name": {"type": "string"}, "rows": {"type": "array", "items": {"type": "array", "items": {}}}}}},
-         "content_base64": {"type": "string"}, "use_received_file": {"type": "string"},
-         "send_to_chat": {"type": "boolean"}}, "required": []}},
+         "content_base64": {"type": "string"},
+         "use_received_file": {"type": "string", "description": "имя присланного пользователем файла или «last»"},
+         "send_to_chat": {"type": "boolean", "description": "после создания вложения прислать копию в чат"}}, "required": []}},
     {"name": "study_get_attachment",
      "description": "Вложение задания «Учёбы»: action read — прочитать содержимое (docx, xlsx, pptx, pdf, txt и др.), "
-                    "action send — прислать файл пользователю в чат. Задание — task_id или subject + task_title; "
-                    "вложение — attachment (id или часть имени; если оно единственное — можно не указывать). "
-                    "Длинный PDF/текст читается целиком чанками: если в ответе есть next_offset — повтори с offset=next_offset.",
+                    "action send — прислать файл пользователю в чат. Задание — task_id или subject + task_title "
+                    "(несколько заданий → needs_clarification со списком; нет → not_found). "
+                    "Вложение — attachment (id или часть имени; если единственное — можно не указывать; несколько — уточни). "
+                    "Длинный PDF/текст — чанками: next_offset → повтори с offset. "
+                    "Ошибки: not_found / bad_args / too_large / other — смотри message.",
      "input_schema": {"type": "object", "properties": {
-         "task_id": {"type": "string"}, "subject": {"type": "string"}, "task_title": {"type": "string"},
-         "attachment": {"type": "string"}, "action": {"type": "string", "enum": ["read", "send"]},
+         "task_id": {"type": "string", "description": "id задания из get_data(study)"},
+         "assignment_id": {"type": "string", "description": "синоним task_id"},
+         "subject": {"type": "string"}, "task_title": {"type": "string"},
+         "attachment": {"type": "string", "description": "id или часть имени вложения"},
+         "action": {"type": "string", "enum": ["read", "send"]},
          "offset": {"type": "integer", "description": "С какого символа продолжить чтение длинного файла (из next_offset)."}},
          "required": ["action"]}},
 ]
@@ -6480,21 +6491,37 @@ def _study_tasks_brief(app: dict, subject_id: str) -> list:
             for t in app.get("studyTasks") or [] if t.get("subjectId") == subject_id][:30]
 
 
+def _study_task_candidates(tasks: list) -> list:
+    return [{"id": t.get("id"), "title": t.get("title"), "status": t.get("status")} for t in tasks][:30]
+
+
 def _resolve_study_task(app: dict, inp: dict, create: bool = False):
-    """Находит задание «Учёбы» по id или по предмету+названию. → (task, None) | (None, {error…})."""
+    """Находит задание «Учёбы» по id или по предмету+названию.
+    → (task, None) | (None, {error: not_found|bad_args, message…}) | (None, {needs_clarification, tasks…})."""
     subjects, tasks = app.get("studySubjects") or [], app.get("studyTasks") or []
-    tid = (inp.get("task_id") or "").strip()
+    tid = (inp.get("task_id") or inp.get("assignment_id") or "").strip()
     if tid:
         t = next((x for x in tasks if x.get("id") == tid), None)
-        return (t, None) if t else (None, {"error": "task_id не найден — возьми id из get_data(study)"})
+        return (t, None) if t else (None, {
+            "error": "not_found",
+            "message": "task_id не найден — возьми id из get_data(study)",
+        })
     sname, ttl = (inp.get("subject") or "").strip(), (inp.get("task_title") or "").strip()
     names = [s_.get("name") for s_ in subjects]
     if not sname:
-        return None, {"error": "укажи task_id либо subject + task_title", "subjects": names}
+        return None, {
+            "error": "bad_args",
+            "message": "укажи task_id либо subject + task_title",
+            "subjects": names,
+        }
     subj = next((x for x in subjects if (x.get("name") or "").strip().lower() == sname.lower()), None) \
         or next((x for x in subjects if _fuzzy(sname, x.get("name"))), None)
     if not subj:
-        return None, {"error": f"предмет «{sname}» не найден", "subjects": names}
+        return None, {
+            "error": "not_found",
+            "message": f"предмет «{sname}» не найден",
+            "subjects": names,
+        }
     sub_tasks = [t for t in tasks if t.get("subjectId") == subj.get("id")]
     if ttl:
         cand = [t for t in sub_tasks if _fuzzy(ttl, t.get("title"))]
@@ -6505,18 +6532,38 @@ def _resolve_study_task(app: dict, inp: dict, create: bool = False):
         if len(cand) == 1:
             return cand[0], None
         if len(cand) > 1:
-            return None, {"error": "подходит несколько заданий — уточни у пользователя",
-                          "tasks": _study_tasks_brief(app, subj.get("id"))}
+            return None, {
+                "needs_clarification": True,
+                "message": (f"Подходит несколько заданий по предмету «{subj.get('name')}». "
+                            "Уточни task_id или точное название и повтори."),
+                "tasks": _study_task_candidates(cand),
+            }
         if create:
             res = create_record_generic(app, "studyTasks", {"subjectId": subj.get("id"), "title": ttl})
             return next(t for t in _collection_array(app, "studyTasks") if t.get("id") == res["id"]), None
-    else:
-        opens = [t for t in sub_tasks if t.get("status") != "done"]
-        if len(opens) == 1:
-            return opens[0], None
-    return None, {"error": "задание не найдено или не указано какое — уточни у пользователя "
-                           "(либо create_if_missing:true вместе с task_title)",
-                  "subject": subj.get("name"), "tasks": _study_tasks_brief(app, subj.get("id"))}
+        return None, {
+            "error": "not_found",
+            "message": (f"задание «{ttl}» по предмету «{subj.get('name')}» не найдено "
+                        "(либо create_if_missing:true вместе с task_title)"),
+            "subject": subj.get("name"),
+            "tasks": _study_tasks_brief(app, subj.get("id")),
+        }
+    opens = [t for t in sub_tasks if t.get("status") != "done"]
+    if len(opens) == 1:
+        return opens[0], None
+    if len(opens) > 1:
+        return None, {
+            "needs_clarification": True,
+            "message": (f"По предмету «{subj.get('name')}» несколько открытых заданий. "
+                        "Укажи task_id или task_title."),
+            "tasks": _study_task_candidates(opens),
+        }
+    return None, {
+        "error": "not_found",
+        "message": "задание не найдено — укажи task_title (либо create_if_missing:true вместе с task_title)",
+        "subject": subj.get("name"),
+        "tasks": _study_tasks_brief(app, subj.get("id")),
+    }
 
 
 def _bytes_from_attach_input(inp: dict):
@@ -6586,12 +6633,25 @@ def _file_read_limit(app: dict = None) -> int:
         return int(_LOOP_FALLBACK["fileReadChars"])
 
 
+def _attach_read_error(exc) -> dict:
+    """Класс ошибки чтения вложения для ai_diag: not_found / bad_args / too_large / other."""
+    msg = str(exc)
+    low = msg.lower()
+    if re.search(r"слишком больш|too large|больше \d+", low):
+        return {"error": "too_large", "message": msg}
+    if re.search(r"формат|нужен|пустое|расширение|не читаю|устарел", low):
+        return {"error": "bad_args", "message": msg}
+    if re.search(r"не найден|нет текст|защищён паролем|поврежд", low):
+        return {"error": "not_found", "message": msg}
+    return {"error": "other", "message": msg}
+
+
 def _read_or_send_attachment(att: dict, action: str, offset: int = 0, app: dict = None) -> dict:
     path = _attachment_path(att)
     if path is None:
-        return {"error": "некорректное вложение"}
+        return {"error": "bad_args", "message": "некорректное вложение"}
     if not path.exists():
-        return {"error": "файл вложения не найден на сервере (мог быть удалён)"}
+        return {"error": "not_found", "message": "файл вложения не найден на сервере (мог быть удалён)"}
     name = att.get("name") or path.name
     ext = file_tools.ext_of(name)
     if action == "send":
@@ -6603,14 +6663,15 @@ def _read_or_send_attachment(att: dict, action: str, offset: int = 0, app: dict 
                                kind="photo" if is_img else "document")
         return res if res.get("error") else {"ok": True, "sent": name}
     if att.get("kind") in ("image", "video") or ext in ("jpg", "jpeg", "png", "webp", "gif", "heic", "mp4", "mov", "mp3", "m4a", "wav"):
-        return {"error": f"«{name}» — изображение/аудио/видео, содержимое я не читаю; могу прислать файл (action send)"}
+        return {"error": "bad_args",
+                "message": f"«{name}» — изображение/аудио/видео, содержимое я не читаю; могу прислать файл (action send)"}
     if path.stat().st_size > 50 * 1024 * 1024:
-        return {"error": "файл больше 50 МБ — читать не буду"}
+        return {"error": "too_large", "message": "файл больше 50 МБ — читать не буду"}
     try:
         limit = _file_read_limit(app)
         r = file_tools.read_file(path.read_bytes(), name, limit=limit, offset=offset)
     except file_tools.FileToolError as e:
-        return {"error": str(e)}
+        return _attach_read_error(e)
     out = {"ok": True, "name": name, "text": r["text"], "truncated": r["truncated"], "total": r.get("total"),
            "offset": r.get("offset", 0)}
     if r.get("next_offset") is not None:
@@ -6645,12 +6706,24 @@ def study_attach_file(app: dict, inp: dict) -> dict:
     try:
         got = _bytes_from_attach_input(inp)
     except file_tools.FileToolError as e:
-        return {"error": f"не удалось собрать файл: {e}"}
+        return {"error": "bad_args", "message": f"не удалось собрать файл: {e}"}
     if isinstance(got, dict):
+        # ошибки вроде «присланного файла не нашёл» / «нужен filename» — классы для diag
+        err_txt = str(got.get("error") or "")
+        if err_txt and "error" in got and got.get("error") not in ("not_found", "bad_args", "too_large", "other"):
+            low = err_txt.lower()
+            if re.search(r"не нашёл|не найден", low):
+                return {**got, "error": "not_found", "message": err_txt}
+            if re.search(r"нужен|не декодир", low):
+                return {**got, "error": "bad_args", "message": err_txt}
         return got
     name, data = got
     saved = _save_attachment_bytes(name, data, "«Учёбе»")
     if not saved.get("ok"):
+        err_txt = str(saved.get("error") or "")
+        if re.search(r"больше|пустой", err_txt, re.I):
+            return {"error": "too_large" if "больше" in err_txt.lower() else "bad_args",
+                    "message": err_txt, **{k: v for k, v in saved.items() if k != "error"}}
         return saved
     att = saved["att"]
     res = update_record_generic(app, "studyTasks", task["id"], {"attachments": list(task.get("attachments") or []) + [att]})
@@ -6658,7 +6731,8 @@ def study_attach_file(app: dict, inp: dict) -> dict:
         saved["path"].unlink(missing_ok=True)
         return res
     subj = next((x for x in app.get("studySubjects") or [] if x.get("id") == task.get("subjectId")), {})
-    out = {"ok": True, "task": task.get("title"), "subject": subj.get("name"), "file": name, "size": len(data)}
+    out = {"ok": True, "task": task.get("title"), "subject": subj.get("name"), "file": name, "size": len(data),
+           "task_id": task.get("id")}
     if inp.get("send_to_chat") and ctx and tg_bot:
         sent = tg_bot.file_send(ctx, filename=name, content_base64=base64.b64encode(data).decode(),
                                 caption=f"{task.get('title') or ''} · {subj.get('name') or ''}".strip(" ·"))
@@ -6674,10 +6748,12 @@ def study_get_attachment(app: dict, inp: dict) -> dict:
         return err
     atts = task.get("attachments") or []
     if not atts:
-        return {"error": "у задания нет вложений", "task": task.get("title")}
+        return {"error": "not_found", "message": "у задания нет вложений", "task": task.get("title")}
     cand = _pick_attachment(atts, inp.get("attachment") or "")
     if len(cand) != 1:
-        return {"error": "укажи attachment — какое вложение нужно", "attachments": _attachment_brief(atts)}
+        return {"needs_clarification": True,
+                "message": "Укажи attachment — какое вложение нужно (id или часть имени).",
+                "attachments": _attachment_brief(atts), "task": task.get("title")}
     try:
         offset = max(0, int(inp.get("offset") or 0))
     except (TypeError, ValueError):
@@ -6988,12 +7064,13 @@ def _prompt_pieces(app: dict = None, with_tg: bool = False) -> dict:
         "«Подключи на пару», «подключись на пару сейчас», «зайди на пару» — study_join: он сам берёт текущую "
         "или ближайшую пару, её ссылку и открывает в одной вкладке Chrome на ПК. Не вызывай для этого browse_start "
         "и не выдумывай ссылку.\n\n"
-        "10. Файлы в «Учёбе»: study_attach_file(subject, task_title, filename, content/sheets) — создать файл (docx, xlsx, "
-        "pptx, pdf, txt, csv…) и положить его вложением в задание; study_get_attachment(action read|send) — прочитать "
-        "вложение задания или прислать его пользователю. «Сформируй файл … и положи в задачу по предмету X» → сначала "
-        "get_data(study), найди предмет и задание (нет подходящего — спроси, какое; новое — create_if_missing), потом "
-        "один вызов study_attach_file с готовым полным содержимым. Файл, который пользователь только что прислал, "
-        "кладётся через use_received_file. После успеха скажи, куда именно положил (предмет → задание → имя файла).\n\n"
+        "10. Файлы в «Учёбе»: study_attach_file — создать файл (docx/xlsx/pptx/pdf/…) и положить вложением; "
+        "study_get_attachment(action read|send) — прочитать или прислать. «Сделай PDF/файл, пришли и добавь в задание»: "
+        "1) get_data(study) → task_id; 2) собери файл (file_tools: content/sheets или tg_send_file); 3) отправь в Telegram; "
+        "4) study_attach_file с task_id и готовым filename+content (или send_to_chat:true в том же вызове после сборки). "
+        "Не вызывай attach до создания файла. По subject+task_title: один кандидат — ок; несколько — needs_clarification "
+        "(спроси и остановись); ноль — not_found. Присланный пользователем файл — use_received_file. "
+        "После успеха скажи, куда положил (предмет → задание → имя файла).\n\n"
     )
     tail = (
         "ПОДТВЕРЖДЕНИЕ: удаление (delete_record, kanban_delete_task, cooking_plan_delete_ingredient) и любая запись в финансовые разделы "
@@ -7048,9 +7125,10 @@ def _prompt_items_compact(on, domain_list: str, nav_list: str, write_list: str) 
     if on("study"):
         out += ("7. Учёба: study_schedule — расписание пар (РЭУ, rasp.rea.ru; вопросы про пары, универ, аудитории — сначала он; в Apple "
                 "Календарь «Учеба» пары дублируются сами — не добавляй). «Подключи на пару сейчас» — study_join, не browse_start. "
-                "Файл в задание: get_data(study) → предмет и задание (нет подходящего "
-                "— спроси; новое — create_if_missing) → один вызов study_attach_file с готовым полным содержимым; присланный файл — "
-                "use_received_file; study_get_attachment — прочитать/прислать вложение. После успеха скажи, куда положил.\n\n")
+                "«Сделай PDF и вложи»: get_data(study)→task_id → создать файл (content/tg_send_file) → отправить в Telegram → "
+                "study_attach_file(task_id, filename, content) или send_to_chat:true; не attach до создания файла. "
+                "По subject+title: один — ок, несколько — needs_clarification, ноль — not_found; create_if_missing если надо новое; "
+                "присланный файл — use_received_file; study_get_attachment — прочитать/прислать. После успеха скажи, куда положил.\n\n")
     out += ("«Напомни …» → плановая задача (plan_create), а не Apple Напоминание, если пользователь прямо не просит Apple. "
             "Резидентское разрешение — parking_permit_* во вкладке «Разрешения», не заметка автомобиля и не plan_create.\n\n")
     return out
@@ -7797,8 +7875,13 @@ def _error_hint(name: str, inp: dict, output: dict, app: dict, tool_names: set, 
         cols = [f"{c.get('id')} — {c.get('title')}" for c in _kanban_columns(app)]
         return "columnId — id колонки из списка: " + "; ".join(cols)
     if err in ("not_found", "task_not_found", "plan_not_found", "ingredient_not_found", "subtask_not_found"):
+        if name in ("study_attach_file", "study_get_attachment"):
+            return ("Задания/предмета с таким id нет. Сначала get_data(study), возьми точный task_id "
+                    "(или выбери из tasks в ответе ошибки) и повтори; не выдумывай id.")
         return ("Записи с таким id нет. Не выдумывай id: сначала get_data по нужному разделу (для задач — house_tasks), "
                 "найди запись и возьми её id из ответа, потом повтори вызов.")
+    if name in ("study_attach_file", "study_get_attachment") and output.get("needs_clarification"):
+        return "Несколько кандидатов — спроси пользователя (перечисли id/названия из tasks) и остановись; не угадывай."
     if err == "date_required":
         return f"Передай date в формате YYYY-MM-DD (сегодня {today_msk().isoformat()})."
     if err == "unknown_tool":
@@ -8083,7 +8166,8 @@ class _TurnState:
             except Exception as e:
                 exc = e
                 output = {"error": f"внутренняя ошибка инструмента ({e.__class__.__name__}): {str(e)[:200]}"}
-        if isinstance(output, dict) and output.get("error") and not output.get("hint") and not output.get("needs_confirmation"):
+        if (isinstance(output, dict) and not output.get("hint") and not output.get("needs_confirmation")
+                and (output.get("error") or output.get("needs_clarification"))):
             try:
                 hint = _error_hint(name, inp, output, self.app, self.names(), self.groups is not None)
             except Exception:
