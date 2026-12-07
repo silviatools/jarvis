@@ -1329,13 +1329,13 @@ def tool_attachment(inp: dict, allowed=None, ctx=None, tg_bot=None) -> dict:
                     _image={"media_type": att["mime"], "b64": base64.b64encode(data).decode()})
     try:
         offset = max(0, int(inp.get("offset") or 0))
-        r = file_tools.read_file(data, name, offset + MAX_TEXT)
+        r = file_tools.read_file(data, name, limit=MAX_TEXT, offset=offset)
     except file_tools.FileToolError as e:
         return dict(info, error=f"Не прочитал: {e}. Могу прислать файл в чат (action=send).")
-    text = r["text"][offset:]
-    out = dict(info, format=r["format"], text=text)
-    if r["truncated"]:
-        out["next_offset"] = offset + MAX_TEXT
+    out = dict(info, format=r["format"], text=r["text"], total=r.get("total"), offset=r.get("offset", offset))
+    if r.get("truncated"):
+        out["next_offset"] = r.get("next_offset")
+        out["note"] = r.get("note")
     return out
 
 

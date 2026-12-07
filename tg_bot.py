@@ -1617,8 +1617,14 @@ def extract_attachments(token: str, msg: dict, openai_key: str = ""):
                 images.append({"media_type": mime, "b64": base64.b64encode(data).decode()})
             else:
                 try:
-                    body = file_tools.read_file(data, name, MAX_TEXT_FILE_CHARS)["text"]
-                    note = f"[Файл «{name}»]\n{body or '(файл пуст)'}"
+                    got = file_tools.read_file(data, name, limit=MAX_TEXT_FILE_CHARS, offset=0)
+                    body = got.get("text") or ""
+                    if got.get("truncated"):
+                        note = (f"[Файл «{name}», {got.get('total', 0)} символов — ниже часть 1; "
+                                f"остальное дочитай study_get_attachment/kanban_get_attachment "
+                                f"с offset={got.get('next_offset')} или через вложение задания]\n{body}")
+                    else:
+                        note = f"[Файл «{name}»]\n{body or '(файл пуст)'}"
                 except file_tools.FileToolError as e:
                     note = f"[Файл «{name}» получен ({len(data) // 1024} КБ), но не прочитан: {e}]"
                 text = (text + "\n\n" if text else "") + note

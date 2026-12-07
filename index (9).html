@@ -10434,7 +10434,7 @@ function AiCostBlocks({ data, setData, settings, presets, assignments }) {
   );
 }
 
-const AI_LOOP_DEFAULTS = { maxSteps: 8, sameCallRetries: 0, errorStop: 4, resultMaxChars: 30000, dedupeReads: true, validateArgs: true, finalAnswerOnLimit: true };
+const AI_LOOP_DEFAULTS = { maxSteps: 8, sameCallRetries: 0, errorStop: 4, resultMaxChars: 30000, dedupeReads: true, validateArgs: true, finalAnswerOnLimit: true, openaiTimeout: 90, openaiHeavyTimeout: 240, openaiTimeoutRetries: 1, openaiHeavyChars: 40000, fileReadChars: 60000 };
 
 const AI_GROUPS_DEFAULTS = { stickyMinutes: 10, baseGroups: [], keepAcrossDialogs: false };
 
@@ -10488,6 +10488,11 @@ function AiLoopSettings({ cfg, defaults, save }) {
       {num('sameCallRetries', 'Повторов одного неудачного вызова', 'Тот же вызов с теми же аргументами после ошибки по умолчанию не повторяется (0). Сбои связи и таймауты получают на один повтор больше.', 0, 5)}
       {num('errorStop', 'Остановка после ошибок подряд', 'После стольких неудачных вызовов подряд инструменты отключаются и ассистент объясняет, что не получилось.', 2, 20)}
       {num('resultMaxChars', 'Максимальный размер результата инструмента, знаков', 'Очень длинные результаты обрезаются с пометкой, чтобы не оплачивать их на каждом шаге. Файлы и вложения не обрезаются. 0 — не ограничивать.', 0, 500000)}
+      {num('openaiTimeout', 'Таймаут OpenAI, обычный запрос (сек)', 'Сколько ждать ответ API на короткий запрос без крупных вложений. Короткие ходы не растягиваем.', 30, 300)}
+      {num('openaiHeavyTimeout', 'Таймаут OpenAI, тяжёлый запрос (сек)', 'Если во входе есть файл/картинка или очень длинный текст — ждём дольше (PDF, разбор задания). Не ниже обычного таймаута.', 60, 600)}
+      {num('openaiTimeoutRetries', 'Повторов при таймауте OpenAI', 'Только Read timeout / обрыв связи: 1–2 повтора с паузой и коротким «повторяю…» в чат. Успешный ответ не дублируется.', 0, 2)}
+      {num('openaiHeavyChars', 'Порог «тяжёлого» входа, знаков', 'Суммарный текст сообщений шага; при превышении или наличии картинки берётся тяжёлый таймаут.', 5000, 500000)}
+      {num('fileReadChars', 'Чтение файла за один вызов, знаков', 'PDF и другие файлы отдаются модели чанками этого размера. Если не хватило — next_offset, без молчаливой обрезки.', 5000, 500000)}
       <AiSwitchRow title="Пропускать повторное чтение" testid="ai-loop-dedupe"
         desc="Если ассистент снова просит те же данные (get_data, погода, календарь), а с тех пор ничего не менялось, ему отвечают «данные уже у тебя выше»."
         on={loop.dedupeReads} onChange={v => set({ dedupeReads: v })} />
