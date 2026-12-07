@@ -6337,10 +6337,12 @@ ASSISTANT_TOOLS = [
         "name": "kanban_get_attachment",
         "description": "Вложение задачи «Дела → Задачи»: action read — прочитать содержимое (docx, xlsx, pptx, pdf, txt и др.), "
                        "action send — прислать файл пользователю в чат. Задача — task_id или task_title; "
-                       "вложение — attachment (id или часть имени; если оно единственное — можно не указывать).",
+                       "вложение — attachment (id или часть имени; если оно единственное — можно не указывать). "
+                       "Длинный файл — чанками: next_offset → повтори с offset.",
         "input_schema": {"type": "object", "properties": {
             "task_id": {"type": "string"}, "task_title": {"type": "string"},
-            "attachment": {"type": "string"}, "action": {"type": "string", "enum": ["read", "send"]}},
+            "attachment": {"type": "string"}, "action": {"type": "string", "enum": ["read", "send"]},
+            "offset": {"type": "integer", "description": "С какого символа продолжить чтение длинного файла."}},
             "required": ["action"]},
     },
     {
@@ -6452,10 +6454,12 @@ STUDY_FILE_TOOLS = [
     {"name": "study_get_attachment",
      "description": "Вложение задания «Учёбы»: action read — прочитать содержимое (docx, xlsx, pptx, pdf, txt и др.), "
                     "action send — прислать файл пользователю в чат. Задание — task_id или subject + task_title; "
-                    "вложение — attachment (id или часть имени; если оно единственное — можно не указывать).",
+                    "вложение — attachment (id или часть имени; если оно единственное — можно не указывать). "
+                    "Длинный PDF/текст читается целиком чанками: если в ответе есть next_offset — повтори с offset=next_offset.",
      "input_schema": {"type": "object", "properties": {
          "task_id": {"type": "string"}, "subject": {"type": "string"}, "task_title": {"type": "string"},
-         "attachment": {"type": "string"}, "action": {"type": "string", "enum": ["read", "send"]}},
+         "attachment": {"type": "string"}, "action": {"type": "string", "enum": ["read", "send"]},
+         "offset": {"type": "integer", "description": "С какого символа продолжить чтение длинного файла (из next_offset)."}},
          "required": ["action"]}},
 ]
 STUDY_FILE_TOOL_NAMES = {t["name"] for t in STUDY_FILE_TOOLS}
@@ -6574,7 +6578,15 @@ def _attachment_brief(atts: list) -> list:
     return [{"id": a.get("id"), "name": a.get("name"), "size": a.get("size")} for a in atts]
 
 
-def _read_or_send_attachment(att: dict, action: str) -> dict:
+def _file_read_limit(app: dict = None) -> int:
+    try:
+        loop = ai_usage.normalize((app or {}).get("settings") or {})["loop"] if ai_usage else _LOOP_FALLBACK
+        return int(loop.get("fileReadChars") or _LOOP_FALLBACK["fileReadChars"])
+    except Exception:
+        return int(_LOOP_FALLBACK["fileReadChars"])
+
+
+def _read_or_send_attachment(att: dict, action: str, offset: int = 0, app: dict = None) -> dict:
     path = _attachment_path(att)
     if path is None:
         return {"error": "некорректное вложение"}
@@ -6595,10 +6607,16 @@ def _read_or_send_attachment(att: dict, action: str) -> dict:
     if path.stat().st_size > 50 * 1024 * 1024:
         return {"error": "файл больше 50 МБ — читать не буду"}
     try:
-        r = file_tools.read_file(path.read_bytes(), name)
+        limit = _file_read_limit(app)
+        r = file_tools.read_file(path.read_bytes(), name, limit=limit, offset=offset)
     except file_tools.FileToolError as e:
         return {"error": str(e)}
-    return {"ok": True, "name": name, "text": r["text"], "truncated": r["truncated"]}
+    out = {"ok": True, "name": name, "text": r["text"], "truncated": r["truncated"], "total": r.get("total"),
+           "offset": r.get("offset", 0)}
+    if r.get("next_offset") is not None:
+        out["next_offset"] = r["next_offset"]
+        out["note"] = r.get("note") or f"файл длинный — продолжить чтение с offset={r['next_offset']}"
+    return out
 
 
 def _forget_task_files(app: dict, atts: list) -> None:
@@ -6660,7 +6678,11 @@ def study_get_attachment(app: dict, inp: dict) -> dict:
     cand = _pick_attachment(atts, inp.get("attachment") or "")
     if len(cand) != 1:
         return {"error": "укажи attachment — какое вложение нужно", "attachments": _attachment_brief(atts)}
-    return _read_or_send_attachment(cand[0], inp.get("action"))
+    try:
+        offset = max(0, int(inp.get("offset") or 0))
+    except (TypeError, ValueError):
+        offset = 0
+    return _read_or_send_attachment(cand[0], inp.get("action"), offset=offset, app=app)
 
 
 def _kanban_tasks_brief(app: dict) -> list:
@@ -6747,7 +6769,11 @@ def kanban_get_attachment(app: dict, inp: dict) -> dict:
     cand = _pick_attachment(atts, inp.get("attachment") or "")
     if len(cand) != 1:
         return {"error": "укажи attachment — какое вложение нужно", "attachments": _attachment_brief(atts)}
-    return _read_or_send_attachment(cand[0], inp.get("action"))
+    try:
+        offset = max(0, int(inp.get("offset") or 0))
+    except (TypeError, ValueError):
+        offset = 0
+    return _read_or_send_attachment(cand[0], inp.get("action"), offset=offset, app=app)
 
 
 def _weather_code_label(code) -> str:
@@ -7477,10 +7503,100 @@ def _openai_extras(model: str, effort: str, cache_key: str = "", retention: str 
     return extra
 
 
-def _openai_post(api_key: str, body: dict, timeout: int = 60):
+def _openai_loop_cfg(loop=None) -> dict:
+    base = dict(_LOOP_FALLBACK)
+    if isinstance(loop, dict):
+        base.update({k: loop[k] for k in base if k in loop})
+    if ai_usage and loop is None:
+        try:
+            return ai_usage.loop_cfg({})
+        except Exception:
+            pass
+    return base if loop is None else (ai_usage.loop_cfg(loop) if ai_usage else base)
+
+
+def _openai_payload_heavy(messages, tools=None, chars_limit: int = 40000) -> bool:
+    """Тяжёлый ход: картинка/vision или большой текст входа — берём openaiHeavyTimeout."""
+    n = 0
+    for m in messages or []:
+        c = m.get("content") if isinstance(m, dict) else None
+        if isinstance(c, list):
+            for p in c:
+                if not isinstance(p, dict):
+                    n += len(str(p))
+                    continue
+                t = p.get("type")
+                if t in ("image_url", "image", "input_image"):
+                    return True
+                n += len(p.get("text") or "")
+                if n >= chars_limit:
+                    return True
+        elif isinstance(c, str):
+            n += len(c)
+            if n >= chars_limit:
+                return True
+    if tools and len(json.dumps(tools, ensure_ascii=False, default=str)) > chars_limit // 2:
+        return True
+    return False
+
+
+def _openai_timeout_for(loop, messages, tools=None) -> int:
+    cfg = _openai_loop_cfg(loop)
+    heavy = _openai_payload_heavy(messages, tools, cfg.get("openaiHeavyChars", 40000))
+    return int(cfg["openaiHeavyTimeout"] if heavy else cfg["openaiTimeout"])
+
+
+def _openai_transient(exc) -> bool:
+    """Только Read timeout / ConnectionError — на них безопасный повтор без дубля успешного ответа."""
+    if isinstance(exc, (requests.exceptions.ReadTimeout, requests.exceptions.ConnectTimeout,
+                        requests.exceptions.ConnectionError)):
+        return True
+    msg = str(exc).lower()
+    return "read timed out" in msg or "connection aborted" in msg or "connection reset" in msg
+
+
+def _openai_link_error(exc, attempts: int) -> _AssistantError:
+    if _openai_transient(exc):
+        if attempts <= 1:
+            return _AssistantError("ИИ не ответил вовремя.")
+        return _AssistantError(f"ИИ не ответил вовремя, не удалось после {attempts} попыток.")
+    return _AssistantError("Ошибка связи с ИИ: сеть недоступна или соединение оборвалось.")
+
+
+def _openai_notify_retry():
+    """Короткое сообщение в текущий чат бота, если есть контекст; без traceback."""
+    try:
+        if not tg_bot:
+            return
+        ctx = tg_bot.get_ctx()
+        if not ctx:
+            return
+        tg_bot.send_text(ctx.token, ctx.chat_id, "ИИ не ответил вовремя, повторяю…", silent=True)
+    except Exception as e:
+        print(f"  openai retry notify: {e.__class__.__name__}", flush=True)
+
+
+def _openai_http(url: str, headers: dict, body: dict, timeout: int, retries: int = 0):
+    """POST к OpenAI с 1–2 ретраями только на Read timeout / ConnectionError. Успешный ответ не дублируем."""
+    attempts = 1 + max(0, int(retries or 0))
+    last = None
+    for i in range(attempts):
+        try:
+            return requests.post(url, headers=headers, json=body, timeout=timeout)
+        except Exception as e:
+            last = e
+            if not _openai_transient(e) or i + 1 >= attempts:
+                raise _openai_link_error(e, attempts) from e
+            print(f"  openai: {e.__class__.__name__} — повтор {i + 2}/{attempts} (timeout={timeout})", flush=True)
+            _openai_notify_retry()
+            time.sleep(1.5 * (i + 1))
+    raise _openai_link_error(last, attempts)
+
+
+def _openai_post(api_key: str, body: dict, timeout: int = 60, retries: int = 0):
     """POST в Chat Completions. Если API не принял reasoning_effort / prompt_cache_key — один повтор без них."""
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
-    r = requests.post(OPENAI_CHAT_URL, headers=headers, json=body, timeout=timeout)
+    r = _openai_http(OPENAI_CHAT_URL, headers, body, timeout, retries)
     if not r.ok and r.status_code == 400 and ("reasoning_effort" in body or "prompt_cache_key" in body or "prompt_cache_retention" in body):
         try:
             msg = (r.json().get("error") or {}).get("message") or ""
@@ -7490,11 +7606,11 @@ def _openai_post(api_key: str, body: dict, timeout: int = 60):
             _RETENTION_REFUSED.add(body.get("model"))
             print(f"  openai: срок кэша не принят ({msg[:120]}) — повтор без него, для {body.get('model')} больше не шлём", flush=True)
             body = {k: v for k, v in body.items() if k != "prompt_cache_retention"}
-            r = requests.post(OPENAI_CHAT_URL, headers=headers, json=body, timeout=timeout)
+            r = _openai_http(OPENAI_CHAT_URL, headers, body, timeout, retries)
         elif _LIMIT_ERRORS.search(msg) and not _TOOLS_EFFORT_ERROR.search(msg):
             print(f"  openai: параметры рассуждений/кэша не приняты ({msg[:120]}) — повтор без них", flush=True)
             body = {k: v for k, v in body.items() if k not in ("reasoning_effort", "prompt_cache_key", "prompt_cache_retention")}
-            r = requests.post(OPENAI_CHAT_URL, headers=headers, json=body, timeout=timeout)
+            r = _openai_http(OPENAI_CHAT_URL, headers, body, timeout, retries)
     return r
 
 
@@ -7529,9 +7645,11 @@ def _responses_input(messages: list) -> list:
 
 
 def _responses_call(api_key: str, model: str, messages: list, tools: list, effort: str, cache_key: str = "",
-                    max_tokens: int = 8192, timeout: int = 120, retention: str = "") -> dict:
+                    max_tokens: int = 8192, timeout: int = None, retention: str = "", retries: int = 0) -> dict:
     """Один запрос через Responses API (там инструменты работают вместе с рассуждениями).
     Возвращает то же, что цикл ждёт от Chat Completions: {content, tool_calls, truncated, usage (в форме chat), effort}."""
+    if timeout is None:
+        timeout = _openai_timeout_for(None, messages, tools)
     body = {"model": model, "input": _responses_input(messages), "max_output_tokens": max_tokens, "store": False}
     if tools:
         body["tools"] = [{"type": "function", **t["function"]} for t in tools]
@@ -7542,23 +7660,20 @@ def _responses_call(api_key: str, model: str, messages: list, tools: list, effor
         if _retention_for(model, retention):
             body["prompt_cache_retention"] = retention
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
-    try:
-        r = requests.post(OPENAI_RESPONSES_URL, headers=headers, json=body, timeout=timeout)
-        if r.status_code == 400 and ("prompt_cache_key" in body or "prompt_cache_retention" in body):
-            try:
-                msg = (r.json().get("error") or {}).get("message") or ""
-            except Exception:
-                msg = ""
-            if "prompt_cache_retention" in body and _RETENTION_ERR.search(msg):
-                _RETENTION_REFUSED.add(model)
-                body.pop("prompt_cache_retention", None)
-                r = requests.post(OPENAI_RESPONSES_URL, headers=headers, json=body, timeout=timeout)
-            elif "prompt_cache" in msg:
-                body.pop("prompt_cache_key")
-                body.pop("prompt_cache_retention", None)
-                r = requests.post(OPENAI_RESPONSES_URL, headers=headers, json=body, timeout=timeout)
-    except Exception as e:
-        raise _AssistantError(f"Ошибка связи с ИИ: {e}")
+    r = _openai_http(OPENAI_RESPONSES_URL, headers, body, timeout, retries)
+    if r.status_code == 400 and ("prompt_cache_key" in body or "prompt_cache_retention" in body):
+        try:
+            msg = (r.json().get("error") or {}).get("message") or ""
+        except Exception:
+            msg = ""
+        if "prompt_cache_retention" in body and _RETENTION_ERR.search(msg):
+            _RETENTION_REFUSED.add(model)
+            body.pop("prompt_cache_retention", None)
+            r = _openai_http(OPENAI_RESPONSES_URL, headers, body, timeout, retries)
+        elif "prompt_cache" in msg:
+            body.pop("prompt_cache_key")
+            body.pop("prompt_cache_retention", None)
+            r = _openai_http(OPENAI_RESPONSES_URL, headers, body, timeout, retries)
     if not r.ok:
         try:
             err = r.json().get("error", {}).get("message")
@@ -7581,27 +7696,38 @@ def _responses_call(api_key: str, model: str, messages: list, tools: list, effor
     return {"content": text, "tool_calls": calls, "truncated": truncated, "usage": usage, "effort": effort}
 
 
-def _openai_step(api_key: str, model: str, effort: str, messages: list, tools: list, cache_key: str = "", retention: str = "") -> dict:
+def _openai_step(api_key: str, model: str, effort: str, messages: list, tools: list, cache_key: str = "",
+                 retention: str = "", timeout: int = None, retries: int = None, loop=None) -> dict:
     """Шаг цикла ассистента у OpenAI. С рассуждениями — через Responses API (Chat Completions не принимает инструменты вместе с
-    reasoning_effort); без них — обычный Chat Completions, а при отказе по этой причине — тоже Responses."""
+    reasoning_effort); без них — обычный Chat Completions, а при отказе по этой причине — тоже Responses.
+    timeout/retries: из loop (тяжёлый вход → openaiHeavyTimeout) либо явные."""
+    cfg = _openai_loop_cfg(loop)
+    if timeout is None:
+        timeout = _openai_timeout_for(cfg, messages, tools)
+    if retries is None:
+        retries = int(cfg.get("openaiTimeoutRetries", 1))
     eff = ai_usage.fit_effort(model, effort) if ai_usage else ""
     if eff and eff != "none":
-        return _responses_call(api_key, model, messages, tools, eff, cache_key, retention=retention)
+        return _responses_call(api_key, model, messages, tools, eff, cache_key, retention=retention,
+                               timeout=timeout, retries=retries)
     body = {"model": model, "max_completion_tokens": 8192, "messages": messages}
     if tools:
         body["tools"] = tools
     body.update(_openai_extras(model, effort, cache_key, retention))
     try:
-        r = _openai_post(api_key, body)
+        r = _openai_post(api_key, body, timeout=timeout, retries=retries)
+    except _AssistantError:
+        raise
     except Exception as e:
-        raise _AssistantError(f"Ошибка связи с ИИ: {e}")
+        raise _openai_link_error(e, 1 + max(0, int(retries or 0))) from e
     if not r.ok:
         try:
             err = r.json().get("error", {}).get("message")
         except Exception:
             err = None
         if r.status_code == 400 and err and _TOOLS_EFFORT_ERROR.search(err):
-            return _responses_call(api_key, model, messages, tools, eff, cache_key, retention=retention)
+            return _responses_call(api_key, model, messages, tools, eff, cache_key, retention=retention,
+                                   timeout=timeout, retries=retries)
         raise _AssistantError(f"Ошибка ИИ: {err or r.status_code}")
     resp = r.json()
     choice = (resp.get("choices") or [{}])[0]
@@ -7622,7 +7748,9 @@ def _log_call(provider: str, model: str, role: str, func: str, effort: str, usag
 
 
 _LOOP_FALLBACK = {"maxSteps": 8, "sameCallRetries": 0, "errorStop": 4, "resultMaxChars": 30000,
-                  "dedupeReads": True, "validateArgs": True, "finalAnswerOnLimit": True}
+                  "dedupeReads": True, "validateArgs": True, "finalAnswerOnLimit": True,
+                  "openaiTimeout": 90, "openaiHeavyTimeout": 240, "openaiTimeoutRetries": 1,
+                  "openaiHeavyChars": 40000, "fileReadChars": 60000}
 # Чтения, повтор которых с теми же аргументами и без записей между ними ничего не даёт: модель уже получила эти данные выше.
 _READ_TOOLS = {"get_data", "get_weather", "calendar_list", "calendar_list_events", "reminders_list", "study_schedule", "browse_tabs", "browse_status"}
 _NEUTRAL_TOOLS = {"tools_more", "navigate"}
@@ -8197,8 +8325,10 @@ def _assistant_loop_openai(history: list, api_key: str, model: str, app: dict, s
         nudge = ts.take_nudge()
         if nudge:
             convo.append({"role": "user", "content": nudge})
-        res = _openai_step(api_key, ts.model, ts.effort, ts.openai_system() + convo,
-                           [] if ts.release else ts.openai_tools(), ("jarvis-" + func) if cache else "", ts.retention if cache else "")
+        step_msgs = ts.openai_system() + convo
+        step_tools = [] if ts.release else ts.openai_tools()
+        res = _openai_step(api_key, ts.model, ts.effort, step_msgs, step_tools,
+                           ("jarvis-" + func) if cache else "", ts.retention if cache else "", loop=ts.loop)
         if ai_usage:
             u = ai_usage.usage_from_openai(res["usage"])
             _log_call("openai", ts.model, role, func, res["effort"], u, ts.step, ts.call_meta())
@@ -9091,14 +9221,18 @@ def _llm_text(conf, system: str, user: str, max_tokens: int = 2500, timeout: int
             body = {"model": model, "max_completion_tokens": max_tokens,
                     "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
             body.update(_openai_extras(model, effort))
-            r = _openai_post(key, body, timeout=timeout)
+            r = _openai_post(key, body, timeout=timeout, retries=1 if timeout and timeout >= 120 else 0)
         else:
             r = requests.post(ANTHROPIC_MESSAGES_URL,
                               headers={"Content-Type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01"},
                               json={"model": model, "max_tokens": max_tokens, "system": system,
                                     "messages": [{"role": "user", "content": user}]}, timeout=timeout)
+    except _AssistantError:
+        raise
     except Exception as e:
-        raise _AssistantError(f"Ошибка связи с ИИ: {e}")
+        if provider == "openai":
+            raise _openai_link_error(e, 1) from e
+        raise _AssistantError("Ошибка связи с ИИ: сеть недоступна или соединение оборвалось.") from e
     if not r.ok:
         try:
             err = r.json().get("error", {}).get("message")

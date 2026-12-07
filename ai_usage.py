@@ -87,9 +87,16 @@ GROUPS_DEFAULTS = {"stickyMinutes": 10, "baseGroups": [], "keepAcrossDialogs": F
 GROUPS_STICKY_MAX = 1440
 
 # Защита цикла ассистента от пустых шагов (jarvis._TurnState). Границы — (мин, макс).
+# openaiTimeout / openaiHeavyTimeout — read timeout HTTP к OpenAI (сек); тяжёлый ход —
+# вложение/vision/большой вход. openaiTimeoutRetries — повторы только на Read timeout / ConnectionError.
+# fileReadChars — сколько символов файла отдаём модели за один вызов (продолжение через offset).
 LOOP_DEFAULTS = {"maxSteps": 8, "sameCallRetries": 0, "errorStop": 4, "resultMaxChars": 30000,
-                 "dedupeReads": True, "validateArgs": True, "finalAnswerOnLimit": True}
-LOOP_LIMITS = {"maxSteps": (2, 40), "sameCallRetries": (0, 5), "errorStop": (2, 20), "resultMaxChars": (0, 500000)}
+                 "dedupeReads": True, "validateArgs": True, "finalAnswerOnLimit": True,
+                 "openaiTimeout": 90, "openaiHeavyTimeout": 240, "openaiTimeoutRetries": 1,
+                 "openaiHeavyChars": 40000, "fileReadChars": 60000}
+LOOP_LIMITS = {"maxSteps": (2, 40), "sameCallRetries": (0, 5), "errorStop": (2, 20), "resultMaxChars": (0, 500000),
+               "openaiTimeout": (30, 300), "openaiHeavyTimeout": (60, 600), "openaiTimeoutRetries": (0, 2),
+               "openaiHeavyChars": (5000, 500000), "fileReadChars": (5000, 500000)}
 
 
 def loop_cfg(raw) -> dict:
@@ -105,6 +112,8 @@ def loop_cfg(raw) -> dict:
         out[k] = max(lo, min(hi, v))
     if out["resultMaxChars"] and out["resultMaxChars"] < 2000:
         out["resultMaxChars"] = 2000
+    if out["openaiHeavyTimeout"] < out["openaiTimeout"]:
+        out["openaiHeavyTimeout"] = out["openaiTimeout"]
     for k in ("dedupeReads", "validateArgs", "finalAnswerOnLimit"):
         if isinstance(raw.get(k), bool):
             out[k] = raw[k]

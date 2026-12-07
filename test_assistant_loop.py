@@ -113,12 +113,19 @@ class SettingsTests(unittest.TestCase):
     def test_defaults_and_clamping(self):
         d = ai_usage.normalize({})["loop"]
         self.assertEqual((d["maxSteps"], d["sameCallRetries"], d["errorStop"], d["resultMaxChars"]), (8, 0, 4, 30000))
+        self.assertEqual((d["openaiTimeout"], d["openaiHeavyTimeout"], d["openaiTimeoutRetries"], d["fileReadChars"]),
+                         (90, 240, 1, 60000))
         self.assertTrue(d["dedupeReads"] and d["validateArgs"] and d["finalAnswerOnLimit"])
-        c = ai_usage.loop_cfg({"maxSteps": 999, "sameCallRetries": -4, "errorStop": "x", "resultMaxChars": 5, "dedupeReads": "no", "validateArgs": False})
+        c = ai_usage.loop_cfg({"maxSteps": 999, "sameCallRetries": -4, "errorStop": "x", "resultMaxChars": 5, "dedupeReads": "no", "validateArgs": False,
+                              "openaiTimeout": 10, "openaiHeavyTimeout": 20, "openaiTimeoutRetries": 9, "fileReadChars": 100})
         self.assertEqual((c["maxSteps"], c["sameCallRetries"], c["errorStop"], c["resultMaxChars"]), (40, 0, 4, 2000))
+        self.assertEqual((c["openaiTimeout"], c["openaiHeavyTimeout"], c["openaiTimeoutRetries"], c["fileReadChars"]),
+                         (30, 60, 2, 5000))
         self.assertTrue(c["dedupeReads"])
         self.assertFalse(c["validateArgs"])
         self.assertEqual(ai_usage.loop_cfg({"resultMaxChars": 0})["resultMaxChars"], 0)
+        bumped = ai_usage.loop_cfg({"openaiTimeout": 200, "openaiHeavyTimeout": 100})
+        self.assertEqual(bumped["openaiHeavyTimeout"], 200)
 
     def test_old_settings_without_loop_get_defaults(self):
         self.assertEqual(ai_usage.normalize({"aiModels": {"main": {"model": "gpt-6.1-terra"}}})["loop"], ai_usage.loop_cfg({}))

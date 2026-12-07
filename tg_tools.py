@@ -1395,12 +1395,14 @@ def get_file(peer, message_id, send_to_chat=False, max_chars=30000, offset=0) ->
         out["note"] = "аудио/видео: для голосовых и кружков используй tg_transcribe (нужен Premium); содержимое файла я не читаю"
     else:
         try:
-            r = file_tools.read_file(data, name, offset + max_chars)
-            text = r["text"][offset:]
-            out["text"] = text
-            if r["truncated"] or len(r["text"]) > offset + max_chars:
+            r = file_tools.read_file(data, name, limit=max_chars, offset=offset)
+            out["text"] = r["text"]
+            out["total"] = r.get("total")
+            out["offset"] = r.get("offset", offset)
+            if r.get("truncated"):
                 out["truncated"] = True
-                out["note"] = f"показано до {offset + max_chars} символов; продолжить — offset={offset + max_chars}"
+                out["next_offset"] = r.get("next_offset")
+                out["note"] = r.get("note") or f"показано до {offset + max_chars} символов; продолжить — offset={offset + max_chars}"
         except file_tools.FileToolError as e:
             out["read_error"] = str(e)
     if send_to_chat and ctx:

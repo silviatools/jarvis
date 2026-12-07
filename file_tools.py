@@ -19,7 +19,8 @@ from pathlib import Path
 
 FONT_DIR = Path(__file__).parent / "assets" / "fonts"
 
-READ_LIMIT = 60000          # символов, которые отдаём модели за один файл
+READ_LIMIT = 60000          # символов, которые отдаём модели за один вызов (продолжение — offset)
+READ_HARD_CAP = 2_000_000   # потолок извлечённого текста целиком; больше — явная ошибка, не silent truncate
 TEXT_EXT = {"txt", "md", "csv", "tsv", "json", "xml", "html", "htm", "yaml", "yml", "log", "ini", "py", "js",
             "ts", "sql", "sh", "ics", "srt", "css", "java", "c", "cpp", "h", "cs", "toml", "tex"}
 READABLE_EXT = TEXT_EXT | {"docx", "xlsx", "xlsm", "xls", "pptx", "pdf", "rtf", "odt", "ods", "odp", "zip"}
@@ -168,6 +169,8 @@ def _read_pptx(data: bytes) -> str:
 
 
 def _read_pdf(data: bytes) -> str:
+    """Весь текстовый слой PDF по страницам. Скан без текста — ошибка (vision не подставляем сами).
+    Обрезка по лимиту чанка — в read_file через offset, не здесь."""
     try:
         from pypdf import PdfReader
     except ImportError:
@@ -182,7 +185,8 @@ def _read_pdf(data: bytes) -> str:
         except Exception:
             raise FileToolError("PDF защищён паролем")
     out, total = [], 0
-    for n, page in enumerate(reader.pages, 1):
+    pages = list(reader.pages)
+    for n, page in enumerate(pages, 1):
         try:
             t = (page.extract_text() or "").strip()
         except Exception:
@@ -190,9 +194,10 @@ def _read_pdf(data: bytes) -> str:
         if t:
             out.append(f"--- стр. {n} ---\n{t}")
             total += len(t)
-        if total > READ_LIMIT * 2:
-            out.append("[…остальные страницы пропущены]")
-            break
+            if total > READ_HARD_CAP:
+                raise FileToolError(
+                    f"в PDF больше {READ_HARD_CAP} символов текста ({len(pages)} стр.) — слишком большой для чтения целиком; "
+                    "разбейте документ или попросите нужный раздел")
     if not out:
         raise FileToolError("в PDF нет текстового слоя (похоже, скан) — распознавать картинки в PDF я не умею")
     return "\n".join(out)
@@ -282,8 +287,10 @@ _READERS = {"docx": _read_docx, "xlsx": _read_xlsx, "xlsm": _read_xlsx, "xls": _
 _LEGACY = {"doc": "docx", "ppt": "pptx"}
 
 
-def read_file(data: bytes, name: str, limit: int = READ_LIMIT) -> dict:
-    """→ {"text", "truncated", "format"}. FileToolError — понятная причина отказа."""
+def read_file(data: bytes, name: str, limit: int = READ_LIMIT, offset: int = 0) -> dict:
+    """→ {text, truncated, format, total, offset, next_offset?, note?}.
+    limit — размер чанка; offset — с какого символа продолжить. Не режем молча: при обрезке
+    next_offset и note говорят, как дочитать. FileToolError — понятная причина отказа."""
     ext = ext_of(name)
     if ext in _LEGACY:
         raise FileToolError(f"формат .{ext} устарел и не читается — пересохраните файл как .{_LEGACY[ext]}")
@@ -301,8 +308,32 @@ def read_file(data: bytes, name: str, limit: int = READ_LIMIT) -> dict:
     except Exception as e:
         raise FileToolError(f"не удалось прочитать файл: {e}")
     text = text.strip()
-    truncated = len(text) > limit
-    return {"text": text[:limit] + ("\n[…обрезано]" if truncated else ""), "truncated": truncated, "format": ext}
+    try:
+        offset = max(0, int(offset or 0))
+    except (TypeError, ValueError):
+        offset = 0
+    try:
+        limit = int(limit) if limit is not None else READ_LIMIT
+    except (TypeError, ValueError):
+        limit = READ_LIMIT
+    if limit < 0:
+        limit = READ_LIMIT
+    total = len(text)
+    if offset > total:
+        offset = total
+    end = total if limit == 0 else min(total, offset + limit)
+    chunk = text[offset:end]
+    truncated = end < total
+    note = None
+    next_offset = None
+    if truncated:
+        next_offset = end
+        note = f"показано {offset + 1}–{end} из {total} символов; продолжить — offset={end}"
+        chunk = chunk + f"\n[{note}]"
+    elif offset and total:
+        note = f"показано {offset + 1}–{end} из {total} символов (конец файла)"
+    return {"text": chunk, "truncated": truncated, "format": ext, "total": total,
+            "offset": offset, "next_offset": next_offset, "note": note}
 
 
 # ══ разбор markdown-разметки в блоки ═════════════════════════════════════════
