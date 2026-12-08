@@ -4390,7 +4390,9 @@ const formatMealItem = (item) => item.amount ? `${item.product} ${item.amount}` 
 
 function MealPlanView({ data, setData }) {
   const [expanded, setExpanded] = useState(null);
-  const meals = (data.meals || []).filter(m => !m.archived).map(normalizeMeal);
+  const [showArchive, setShowArchive] = useState(false);
+  const activeMeals = (data.meals || []).filter(m => !m.archived).map(normalizeMeal);
+  const archivedMeals = (data.meals || []).filter(m => m.archived).map(normalizeMeal);
   // Избранное живёт в staredMeals = { ids, updatedAt }: штампованный объект
   // сливается «новее — побеждает» целиком, поэтому СНЯТИЕ звёздочки реально
   // сохраняется. Старый формат (простой массив starredMealIds) при слиянии
@@ -4411,7 +4413,20 @@ function MealPlanView({ data, setData }) {
     });
   };
 
-  const sorted = [...meals].sort((a, b) => {
+  // archived + updatedAt уходят в data.meals через обычный sync (/api/data) —
+  // тот же путь, что и «Управление»; отдельного хранилища нет.
+  const toggleArchive = (e, mealId) => {
+    e.stopPropagation();
+    setData(d => ({
+      ...d,
+      meals: (d.meals || []).map(m =>
+        m.id === mealId ? { ...m, archived: !m.archived, updatedAt: Date.now() } : m
+      ),
+    }));
+    setExpanded(cur => (cur === mealId ? null : cur));
+  };
+
+  const sorted = [...activeMeals].sort((a, b) => {
     const aStarred = starredIds.includes(a.id);
     const bStarred = starredIds.includes(b.id);
     if (aStarred && !bStarred) return -1;
@@ -4419,64 +4434,105 @@ function MealPlanView({ data, setData }) {
     return 0;
   });
 
-  if (sorted.length === 0) return <EmptyState title="Нет рационов" text="Создайте рацион в настройках" />;
+  const renderMealCard = (meal, { archived = false } = {}) => {
+    const isOpen = expanded === meal.id;
+    const isStarred = starredIds.includes(meal.id);
+    const summary = [
+      meal.breakfast[0] && `Завтрак: ${formatMealItem(meal.breakfast[0])}`,
+      meal.snack[0] && `Перекус: ${formatMealItem(meal.snack[0])}`,
+      meal.lunch[0] && `Обед: ${formatMealItem(meal.lunch[0])}`,
+      meal.dinner[0] && `Ужин: ${formatMealItem(meal.dinner[0])}`,
+    ].filter(Boolean).join(' · ');
+
+    return (
+      <div
+        key={meal.id}
+        className={`bg-[var(--surface)] border rounded-2xl overflow-hidden transition-all ${
+          archived ? 'opacity-60 border-[var(--border)]' : isStarred ? 'border-amber-400' : 'border-[var(--border)]'
+        }`}
+      >
+        <button
+          onClick={() => setExpanded(isOpen ? null : meal.id)}
+          className="w-full p-5 text-left flex items-start gap-4"
+        >
+          <div className="flex-1 min-w-0">
+            <div className="flex items-center gap-2 mb-2">
+              <h3 className="font-display text-xl">{meal.name}</h3>
+              {!archived && isStarred && (
+                <span className="text-xs font-medium text-amber-500 bg-amber-50 px-2 py-0.5 rounded-full shrink-0">Сегодня</span>
+              )}
+            </div>
+            <NutritionRow meal={meal} compact />
+            {!isOpen && summary && (
+              <div className="text-sm text-[var(--text-subtle)] truncate mt-2">{summary}</div>
+            )}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {!archived && (
+              <button
+                onClick={(e) => toggleStar(e, meal.id)}
+                className={`w-12 h-12 flex items-center justify-center rounded-2xl transition-all active:scale-90 ${isStarred ? 'text-amber-400 bg-amber-50' : 'text-[var(--border-strong)] bg-[var(--bg)]'}`}
+                title={isStarred ? 'Убрать из избранного' : 'В избранное'}
+              >
+                <Icon name={isStarred ? 'starFilled' : 'star'} size={26} />
+              </button>
+            )}
+            <button
+              onClick={(e) => toggleArchive(e, meal.id)}
+              className="w-12 h-12 flex items-center justify-center rounded-2xl transition-all active:scale-90 text-[var(--border-strong)] bg-[var(--bg)] hover:text-[var(--text)]"
+              title={archived ? 'Вернуть из архива' : 'В архив'}
+            >
+              <Icon name={archived ? 'restore' : 'archive'} size={22} />
+            </button>
+            <div className={`text-[var(--text-muted)] transition-transform ${isOpen ? 'rotate-180' : ''}`}>
+              <Icon name="chevronDown" size={20} />
+            </div>
+          </div>
+        </button>
+
+        {isOpen && (
+          <div className="slide-down border-t border-[var(--border)] px-5 py-6 space-y-5">
+            <NutritionRow meal={meal} />
+            <MealSection title="Завтрак" items={meal.breakfast} />
+            <MealSection title="Перекус" items={meal.snack} />
+            <MealSection title="Обед" items={meal.lunch} />
+            <MealSection title="Ужин" items={meal.dinner} />
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="space-y-3">
-      {sorted.map(meal => {
-        const isOpen = expanded === meal.id;
-        const isStarred = starredIds.includes(meal.id);
-        const summary = [
-          meal.breakfast[0] && `Завтрак: ${formatMealItem(meal.breakfast[0])}`,
-          meal.snack[0] && `Перекус: ${formatMealItem(meal.snack[0])}`,
-          meal.lunch[0] && `Обед: ${formatMealItem(meal.lunch[0])}`,
-          meal.dinner[0] && `Ужин: ${formatMealItem(meal.dinner[0])}`,
-        ].filter(Boolean).join(' · ');
+      {sorted.length === 0 ? (
+        <EmptyState
+          title="Нет рационов"
+          text={archivedMeals.length > 0 ? 'Активных нет — откройте архив ниже или создайте рацион в «Управление»' : 'Создайте рацион в настройках'}
+        />
+      ) : (
+        sorted.map(meal => renderMealCard(meal))
+      )}
 
-        return (
-          <div
-            key={meal.id}
-            className={`bg-[var(--surface)] border rounded-2xl overflow-hidden transition-all ${isStarred ? 'border-amber-400' : 'border-[var(--border)]'}`}
+      {archivedMeals.length > 0 && (
+        <div className="pt-2">
+          <button
+            onClick={() => setShowArchive(!showArchive)}
+            className="flex items-center gap-2 text-[var(--text-muted)] hover:text-[var(--text)] mb-3 text-sm"
           >
-            <button
-              onClick={() => setExpanded(isOpen ? null : meal.id)}
-              className="w-full p-5 text-left flex items-start gap-4"
-            >
-              <div className="flex-1 min-w-0">
-                <div className="flex items-center gap-2 mb-2">
-                  <h3 className="font-display text-xl">{meal.name}</h3>
-                  {isStarred && <span className="text-xs font-medium text-amber-500 bg-amber-50 px-2 py-0.5 rounded-full shrink-0">Сегодня</span>}
-                </div>
-                <NutritionRow meal={meal} compact />
-                {!isOpen && summary && (
-                  <div className="text-sm text-[var(--text-subtle)] truncate mt-2">{summary}</div>
-                )}
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  onClick={(e) => toggleStar(e, meal.id)}
-                  className={`w-12 h-12 flex items-center justify-center rounded-2xl transition-all active:scale-90 ${isStarred ? 'text-amber-400 bg-amber-50' : 'text-[var(--border-strong)] bg-[var(--bg)]'}`}
-                >
-                  <Icon name={isStarred ? 'starFilled' : 'star'} size={26} />
-                </button>
-                <div className={`text-[var(--text-muted)] transition-transform ${isOpen ? 'rotate-180' : ''}`}>
-                  <Icon name="chevronDown" size={20} />
-                </div>
-              </div>
-            </button>
-
-            {isOpen && (
-              <div className="slide-down border-t border-[var(--border)] px-5 py-6 space-y-5">
-                <NutritionRow meal={meal} />
-                <MealSection title="Завтрак" items={meal.breakfast} />
-                <MealSection title="Перекус" items={meal.snack} />
-                <MealSection title="Обед" items={meal.lunch} />
-                <MealSection title="Ужин" items={meal.dinner} />
-              </div>
-            )}
-          </div>
-        );
-      })}
+            <Icon name="archive" size={16} />
+            Архив ({archivedMeals.length})
+            <span className={`transition-transform ${showArchive ? 'rotate-180' : ''}`}>
+              <Icon name="chevronDown" size={16} />
+            </span>
+          </button>
+          {showArchive && (
+            <div className="space-y-3 fade-in">
+              {archivedMeals.map(meal => renderMealCard(meal, { archived: true }))}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
