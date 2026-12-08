@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import ai_diag
 import market_pc
 import browse_skill as b
 
@@ -289,6 +290,8 @@ class BrowseRunTests(Base):
         self.assertFalse(b.execute('browse_start', {'task': 'x', 'url': 'https://kontur.ru/'}, {}, None, None, None, 7)['ok'])
         offline = b.execute('browse_start', {'task': 'https://kontur.ru/'}, {'web_browse': True}, None, lambda: True, lambda *_a: 1, 7)
         self.assertIn(b.TABS_VERSION_TEXT, offline['error'])
+        self.assertIn('не на связи', offline['error'].lower())
+        self.assertNotEqual(ai_diag.classify_error(offline), 'bad_args')
         self.poll()
         missing = b.execute('browse_start', {'task': 'найди цены'}, {'web_browse': True}, None, lambda: True, lambda *_a: 1, 7)
         self.assertFalse(missing['ok'])
@@ -305,6 +308,10 @@ class BrowseRunTests(Base):
             self.assertNotIn('started', result)
         bad = self.tool('browse_start', {'task': 'x', 'url': 'https://kontur.ru/', 'max_actions': 'много'})
         self.assertFalse(bad['ok'])
+        self.assertIn('max_actions', bad['error'])
+        self.assertEqual(ai_diag.classify_error(bad), 'bad_args')
+        coerced = b._int_arg('80', 1, 200, 'max_actions')
+        self.assertEqual(coerced, (80, None))
         for raw in ({'action': 'eval'}, {'action': 'click', 'x': -1, 'y': 2}, {'action': 'type', 'text': ''},
                     {'action': 'key', 'key': 'F5'}, {'action': 'done'}):
             with self.assertRaises(ValueError):

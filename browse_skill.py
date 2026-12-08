@@ -52,14 +52,16 @@ SKILLS = [{'id': 'web_browse', 'title': 'Сайты на моём ПК', 'risk':
 TOOLS = [
     {'name': 'browse_start', 'description': 'Открыть сайт в СВОЕЙ новой вкладке Chrome на ПК и выполнить задание по скриншотам. '
      'Обязательно: task (что сделать) и адрес сайта — поле url (https://…) либо http(s) внутри task, либо tab своей вкладки без нового адреса. '
+     'Синонимы url: link, site, address, href, page. '
      'Вкладка открывается в фоне и не трогает другие вкладки пользователя (лекция, видео). Сразу уходит в фон и возвращает background:true с id задания и вкладки: '
      'ответь, что сайт смотрится в фоне, и закончи ход. Не вызывай browse_status в этом ходе. Итог и вопросы придут отдельными сообщениями. '
-     'max_actions — лимит действий, только если пользователь просит больше обычного (не выше настройки). '
+     'max_actions — только целое число (например 80), не слово; указывай лишь если пользователь просит дольше обычного (не выше настройки). '
+     'Если ПК/расширение не на связи — не повторяй тот же вызов, скажи пользователю подключить Chrome. '
      'tab — id своей вкладки, чтобы продолжить в ней, а не открывать новую. foreground:true — только если просят показать вкладку.',
      'input_schema': {'type': 'object', 'properties': {
          'task': {'type': 'string', 'description': 'Что сделать на сайте (обязательно). Если адреса нет в url/tab — впиши https://… прямо в текст.'},
          'url': {'type': 'string', 'description': 'Адрес страницы http:// или https://. Нужен для новой вкладки, если в task нет ссылки и не указан tab.'},
-         'max_actions': {'type': 'integer', 'description': 'Лимит действий; целое число. Только если просят дольше обычного.'},
+         'max_actions': {'type': 'integer', 'description': 'Лимит действий: только integer (80), не строка и не «много». Не передавай, если пользователь не просил увеличить лимит.'},
          'name': {'type': 'string', 'description': 'Короткое имя вкладки.'},
          'tab': {'type': 'string', 'description': 'Id своей вкладки из browse_tabs — продолжить в ней без нового url.'},
          'foreground': {'type': 'boolean', 'description': 'true только если просят показать вкладку пользователю.'}},
@@ -889,8 +891,14 @@ def _tab_name(text, url, number):
 def _int_arg(value, low, high, label):
     if value is None:
         return None, None
+    if isinstance(value, str):
+        raw = value.strip().replace(' ', '')
+        if re.fullmatch(r'-?\d+', raw):
+            value = int(raw)
+        else:
+            return None, 'Нужно указать ' + label + ' целым числом (например 50), не текстом.'
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < low:
-        return None, label + ' — целое число от ' + str(low) + '.'
+        return None, 'Нужно указать ' + label + ' целым числом от ' + str(low) + '.'
     return min(int(value), high), None
 
 
@@ -942,7 +950,8 @@ def _start_tool(inp, decide, enabled, notify, chat_id, env):
     foreground = bool(inp.get('foreground')) if isinstance(inp.get('foreground'), bool) else not cfg['background']
     with _lock:
         if not _connected_locked():
-            return {'ok': False, 'error': 'Подключите ПК: Chrome с расширением ' + TABS_VERSION_TEXT + ' должен быть открыт и связан с Джарвисом.'}
+            return {'ok': False, 'error': 'ПК не на связи: откройте Chrome с расширением ' + TABS_VERSION_TEXT
+                    + ' и дождитесь связи с Джарвисом. Не повторяйте browse_start, пока ПК не подключён.'}
         legacy = not _tabs_capable_locked()
         active = _active_runs()
         if day_cost_exceeded(cfg):
@@ -1232,7 +1241,8 @@ def open_page(url, task='Открыть страницу', env=None):
     cfg = ((env or {}).get('cfg') or (lambda: config(None)))()
     with _lock:
         if not _connected_locked():
-            return {'ok': False, 'error': 'Подключите ПК: Chrome с расширением ' + TABS_VERSION_TEXT + ' должен быть открыт и связан с Джарвисом.'}
+            return {'ok': False, 'error': 'ПК не на связи: откройте Chrome с расширением ' + TABS_VERSION_TEXT
+                    + ' и дождитесь связи с Джарвисом. Не повторяйте browse_start, пока ПК не подключён.'}
         legacy = not _tabs_capable_locked()
         active = _active_runs()
         if legacy and active:
