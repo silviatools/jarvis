@@ -7351,7 +7351,11 @@ def build_assistant_system_prompt(app: dict = None, with_tg: bool = False, group
         return groups is None or any(g in groups for g in gs)
 
     items = _prompt_items_compact(on, domain_list, nav_list, write_list) if compact else pc["items"]
-    catalog = tool_groups.catalog_line(set(groups)) if (tool_groups and groups is not None) else ""
+    if tool_groups and groups is not None:
+        avail = {t["name"] for t in _assistant_tool_list(app, with_tg)}
+        catalog = tool_groups.catalog_line(set(groups), avail)
+    else:
+        catalog = ""
     body = items + _prompt_sections(app, with_tg, groups) + catalog + pc["tail"]
     if split:
         return pc["head"] + body, pc["date"] + pc["about"]
@@ -7910,8 +7914,11 @@ def _error_hint(name: str, inp: dict, output: dict, app: dict, tool_names: set, 
         return f"Передай date в формате YYYY-MM-DD (сегодня {today_msk().isoformat()})."
     if err == "unknown_tool":
         if groups_on and name not in tool_names:
-            return "Этого инструмента нет в текущем наборе. Вызови tools_more(groups=[…]) с нужной группой и повтори."
+            return ("Этого инструмента нет в текущем наборе. Если его группа есть в enum tools_more — вызови tools_more один раз; "
+                    "если группы в enum нет (навык выключен) — не вызывай tools_more, объясни пользователю.")
         return "Такого инструмента нет. Используй только инструменты из списка этого запроса."
+    if name == "tools_more" and ("недоступн" in err.lower() or "выключен" in err.lower()):
+        return "Эти группы сейчас не подключить. Не повторяй tools_more с ними — работай тем, что есть, или скажи, что навык выключен."
     if err.startswith("внутренняя ошибка"):
         return "Проверь аргументы по схеме инструмента (обязательные поля, типы). Тот же вызов повторять не нужно."
     if name == "plan_cancel":
@@ -7919,8 +7926,16 @@ def _error_hint(name: str, inp: dict, output: dict, app: dict, tool_names: set, 
             return "Не вызывай plan_cancel повторно для этой задачи. Дождись результата или plan_list."
         if "не найдена" in err or "уже в статусе" in err or "Нужно указать" in err:
             return "Сначала plan_list (status=scheduled), возьми точный id одной задачи и вызови plan_cancel один раз."
-    if name == "browse_start" and ("адрес" in err.lower() or "url" in err.lower() or "http" in err.lower()):
-        return "Передай url: «https://…» (или tab своей вкладки). В task — что сделать на сайте."
+    if name == "browse_start":
+        low = err.lower()
+        if "max_actions" in low or "целым числом" in low:
+            return ("max_actions — только целое число вроде 80, не строка и не «много». "
+                    "Если пользователь не просил увеличить лимит — поле не передавай.")
+        if "не на связи" in low or "расширен" in low:
+            return ("ПК с Chrome/расширением сейчас не связан. Не повторяй browse_start с теми же аргументами — "
+                    "скажи пользователю открыть расширение и дождаться связи.")
+        if "адрес" in low or "url" in low or "http" in low:
+            return "Передай url: «https://…» (или tab своей вкладки; алиасы link/site тоже ок). В task — что сделать на сайте."
     if name.startswith("max_") and ("ограничил" in err or "подождите" in err.lower()):
         return "MAX ограничил частоту. Не повторяй тот же max_read_messages сразу — сделай паузу или возьми другой чат."
     if name == "get_data" and (output.get("truncated") or "ужат" in err.lower()):
@@ -8009,7 +8024,11 @@ class _TurnState:
             if self.allowed:   # фоновые задания работают только на чтение: лишних инструментов у модели нет
                 self._tools = [t for t in all_t if t["name"] in self.allowed]
             elif self.groups is not None:
-                self._tools = tool_groups.filter_tools(all_t, self.groups) + [tool_groups.MORE_TOOL]
+                avail = {t["name"] for t in all_t}
+                self._tools = tool_groups.filter_tools(all_t, self.groups)
+                # Не предлагаем tools_more, если подключать уже нечего (все навыки off или группы уже в наборе).
+                if tool_groups.offerable_groups(self.groups, avail):
+                    self._tools = self._tools + [tool_groups.more_tool(self.groups, avail)]
             else:
                 self._tools = all_t
             if _turn_role() not in ("owner", "full"):
@@ -8037,14 +8056,31 @@ class _TurnState:
 
     def expand(self, inp: dict) -> dict:
         req = {g for g in (inp.get("groups") or []) if g in tool_groups.GROUPS and g not in tool_groups.ALWAYS}
+        if not req:
+            return {"ok": False, "error": "Нужно указать groups — список имён групп из схемы tools_more.",
+                    "hint": "Не вызывай tools_more без groups. Смотри enum в схеме инструмента."}
+        already = sorted(g for g in req if g in self.groups)
+        fresh = {g for g in req if g not in self.groups}
         before = self.names()
+        avail_before = {t["name"] for t in _assistant_tool_list(self.app, self.with_tg)}
         self.groups |= req
         self._reset()
         added = sorted(self.names() - before)
         self.out["tools_more"] += 1
-        if not added:
-            return {"ok": False, "error": "в этих группах нет доступных инструментов (навык выключен или группа уже подключена)"}
-        return {"ok": True, "added": added, "note": "новые инструменты доступны в следующем вызове"}
+        if added:
+            return {"ok": True, "added": added, "note": "новые инструменты доступны в следующем вызове"}
+        # Ничего не добавилось: либо группы уже были, либо навык выключен — не крутимся в disabled×N.
+        dead = sorted(g for g in (fresh or req) if not tool_groups._group_has_tools(g, avail_before))
+        if already and not fresh:
+            return {"ok": True, "added": [], "already": already,
+                    "note": "Эти группы уже в наборе. Не вызывай tools_more повторно — бери инструменты из текущего списка."}
+        if dead:
+            return {"ok": False, "error": "Группы недоступны (навык выключен или нет инструментов): " + ", ".join(dead)
+                    + ". Не вызывай tools_more для них снова.",
+                    "unavailable": dead, "already": already or None,
+                    "hint": "Выбери другую группу из enum tools_more или объясни пользователю, что навык выключен."}
+        return {"ok": True, "added": [], "already": already or sorted(req),
+                "note": "Новых инструментов нет. Не вызывай tools_more повторно с теми же groups."}
 
     def adopt(self, name: str):
         """Инструмент вне набора, но навык включён — подключаем его группу (выключенный навык сюда не попадёт: его нет в полном списке)."""
@@ -9287,10 +9323,16 @@ def _esc_conf(app, conf):
     return {"model": c[2], "effort": c[4], "limit": cfg.get("escalationDailyLimit")}
 
 
+# Узкий триггер: код/отладка/явный разбор. Широкие «сравни», «составь план», «сначала…потом», голое «скрипт»
+# давали ложные pre:text на дешёвых ходах (дамп 08.12: ~$2.4 на 8 эскалаций).
 _COMPLEX_RX = re.compile(
-    r"python|javascript|typescript|\bjs\b|\bsql\b|регуляр|макрос|отлад|рефактор|скрипт|напиши код|код на |алгоритм|```|"
-    r"формул[аыу]? в (excel|эксел)|проанализируй|сравни\b|составь план|разбери подробно|подумай как следует|по каждому|"
-    r"сначала.{3,200}(потом|затем)|^/умно|\bумно\b", re.I | re.S)
+    r"python|javascript|typescript|\bjs\b|\bsql\b|регулярн\w*\s*выражен|regex\b|макрос|отлад|рефактор|"
+    r"напиши код|код на |алгоритм|```|формул[аыу]? в (excel|эксел)|"
+    r"проанализируй.{8,}|разбери подробно|подумай как следует|"
+    r"сравни\s+\S.{0,100}?\s+(и|с\b|vs\b|versus\b)|"
+    r"(напиши|сделай|нужен)\s+скрипт|\bскрипт\s+(на|для|python|js)|"
+    r"^/умно\b|\bумно\b",
+    re.I | re.S)
 _COMPLEX_LEN = 6000
 
 

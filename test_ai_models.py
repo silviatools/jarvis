@@ -421,6 +421,15 @@ class EscalationTest(Base):
         self.run_loop(self.app(), "привет, как дела")
         self.assertEqual(self.sent[0]["model"], "gpt-6.1-terra")
 
+    def test_pre_escalation_skips_cheap_false_positives(self):
+        # Дамп 08.12: широкие «сравни/составь план/сначала…потом» уводили на sol без нужды.
+        for text in ("составь план на завтра", "сначала найди потом скажи", "сравни",
+                     "по каждому предмету баллы", "отправь файл", "проанализируй"):
+            self.assertEqual(jarvis._needs_complex(text), "", text)
+        for text in ("напиши python скрипт", "проанализируй документ из вложения",
+                     "разбери подробно что в файле", "сравни смету А и смету Б"):
+            self.assertEqual(jarvis._needs_complex(text), "pre:text", text)
+
     def test_pre_escalation_by_size(self):
         self.script(oai_text("ок"))
         self.run_loop(self.app(), "слово " * 1500)
@@ -515,7 +524,30 @@ class ToolGroupsTest(Base):
         jarvis._assistant_loop_openai([{"role": "user", "content": "привет"}], "k", "m", app, "", False, groups=tool_groups.pick("привет"))
         self.assertNotIn("mail_search", {t["function"]["name"] for t in self.sent[1]["tools"]})
         tool_msg = [m for m in self.sent[1]["messages"] if m["role"] == "tool"][0]
-        self.assertIn("error", json.loads(tool_msg["content"]))
+        body = json.loads(tool_msg["content"])
+        self.assertIn("error", body)
+        self.assertIn("недоступн", body["error"].lower())
+
+    def test_tools_more_already_on_is_ok_not_disabled(self):
+        app = self.app(skills={"mail": True})
+        groups = tool_groups.pick("почта письмо") | {"mail"}
+        self.script(oai_tools(("tools_more", {"groups": ["mail"]})), oai_text("уже есть"))
+        jarvis._assistant_loop_openai([{"role": "user", "content": "ещё раз почта"}], "k", "m", app, "", False, groups=groups)
+        tool_msg = [m for m in self.sent[1]["messages"] if m["role"] == "tool"][0]
+        body = json.loads(tool_msg["content"])
+        self.assertTrue(body.get("ok"))
+        self.assertEqual(body.get("added"), [])
+        self.assertIn("уже", (body.get("note") or "").lower())
+
+    def test_tools_more_omitted_when_nothing_left(self):
+        app = self.app(skills={"mail": False, "web_browse": False, "marketplaces": False, "deck": False,
+                               "notes_docs": False, "health_docs": False, "routes": False})
+        # Все offerable группы уже активны — tools_more не светим.
+        all_g = set(tool_groups.GROUPS) - set(tool_groups.ALWAYS)
+        self.script(oai_text("ок"))
+        jarvis._assistant_loop_openai([{"role": "user", "content": "привет"}], "k", "m", app, "", False, groups=all_g)
+        names = {t["function"]["name"] for t in self.sent[0]["tools"]}
+        self.assertNotIn("tools_more", names)
 
     def test_out_of_set_tool_executes_and_group_is_added(self):
         app = self.app()

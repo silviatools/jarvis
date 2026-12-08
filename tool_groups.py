@@ -92,21 +92,54 @@ _STUDY_CHATS = re.compile(r"учебн[а-яё]*\s+чат", re.I)
 # Если сработали «чтение» или «запись» — приводим связанное: отправка тянет чтение (найти адресата).
 IMPLIES = {"tg_write": ["tg_read"], "tg_topics": ["tg_read"], "tg_org": ["tg_read"], "tg_danger": ["tg_read"], "tg_watch": ["tg_read"]}
 
-MORE_TOOL = {
-    "name": "tools_more",
-    "description": ("Подключить дополнительные группы инструментов, если нужного нет в текущем наборе. "
-                    "Группы: house — канбан; food — питание/готовка; apple — календарь и напоминания Apple; weather — погода; "
-                    "study — учёба, файлы заданий; bot — файлы, чек-листы, картинки, опросы в чат; deck — презентации; "
-                    "tg_read/tg_write/tg_topics/tg_org/tg_danger — личный Telegram (чтение, отправка, темы, порядок, удаление); "
-                    "max_read — личный MAX, только если пользователь назвал MAX/Макс; "
-                    "tg_watch — слежение за чатами; market — маркетплейсы; mail — почта; routes — адреса, маршруты и пробки; health — медицинские документы из фото в «Здоровье»; "
-                    "browse — сайты в браузере на ПК; notes — документы в Заметках; "
-                    "parking — резидентские разрешения во вкладке «Разрешения»; bot_users — кто может общаться с ботом (список, добавить, убрать, режим); ai_cost — расход ИИ, дорогие запросы, отчёт и настройки анализа. После вызова новые инструменты доступны сразу."),
-    "input_schema": {"type": "object",
-                     "properties": {"groups": {"type": "array", "items": {"type": "string", "enum": [g for g in GROUPS if g not in ALWAYS]}},
-                                    "reason": {"type": "string"}},
-                     "required": ["groups"]},
-}
+_MORE_FALLBACK_DESC = (
+    "Подключить дополнительные группы инструментов, если нужного нет в текущем наборе. "
+    "Перечисляй только группы из enum этого вызова. После вызова новые инструменты доступны сразу. "
+    "Не вызывай повторно для уже подключённых или недоступных (выключенный навык) групп."
+)
+
+
+def _group_has_tools(group: str, available_names: set) -> bool:
+    """Есть ли в полном списке хода хотя бы один инструмент этой группы (навык включён)."""
+    if group not in GROUPS or not available_names:
+        return False
+    d = GROUPS[group]
+    names, prefixes = set(d.get("names") or ()), list(d.get("prefixes") or ())
+    for n in available_names:
+        if n in names or any(n.startswith(p) for p in prefixes):
+            return True
+    return False
+
+
+def offerable_groups(active: set, available_names: set) -> list:
+    """Группы, которые ещё не в наборе и реально добавят инструменты."""
+    active = set(active or ())
+    return [g for g in GROUPS if g not in ALWAYS and g not in active and _group_has_tools(g, available_names)]
+
+
+def more_tool(active: set = None, available_names: set = None) -> dict:
+    """Схема tools_more: enum и описание только по группам, которые сейчас можно подключить."""
+    offer = offerable_groups(active or (), available_names or set())
+    if offer:
+        desc = ("Подключить дополнительные группы инструментов, если нужного нет в текущем наборе. "
+                "Доступно сейчас: " + "; ".join(f"{g} — {GROUPS[g]['title']}" for g in offer) + ". "
+                "Не вызывай для групп вне этого списка и не повторяй, если группа уже подключена или навык выключен.")
+        enum = offer
+    else:
+        desc = _MORE_FALLBACK_DESC + " Сейчас подключать нечего — все доступные группы уже в наборе или навыки выключены."
+        enum = [g for g in GROUPS if g not in ALWAYS]
+    return {
+        "name": "tools_more",
+        "description": desc,
+        "input_schema": {"type": "object",
+                         "properties": {"groups": {"type": "array", "items": {"type": "string", "enum": enum}},
+                                        "reason": {"type": "string"}},
+                         "required": ["groups"]},
+    }
+
+
+# Совместимость: статический шаблон (тесты/импорт); в цикле ассистента — more_tool(...).
+MORE_TOOL = more_tool()
 
 _NAME2GROUP = {}
 for _g, _d in GROUPS.items():
@@ -127,12 +160,18 @@ def unassigned(tools: list) -> list:
     return sorted({t["name"] for t in tools if group_of(t["name"]) is None})
 
 
-def catalog_line(active: set) -> str:
-    rest = [f"{g} — {GROUPS[g]['title']}" for g in GROUPS if g not in active and g not in ALWAYS]
-    if not rest:
+def catalog_line(active: set, available_names: set = None) -> str:
+    """Подсказка в промпте: только группы, которые реально добавят инструменты (выключенные навыки не светим)."""
+    if available_names is not None:
+        rest_ids = offerable_groups(active, available_names)
+    else:
+        rest_ids = [g for g in GROUPS if g not in active and g not in ALWAYS]
+    if not rest_ids:
         return ""
-    return ("Часть инструментов подключается по смыслу запроса. Если нужного нет — вызови tools_more(groups) или сразу нужный инструмент. "
-            "Сейчас не подключены: " + "; ".join(rest) + ".\n\n")
+    rest = [f"{g} — {GROUPS[g]['title']}" for g in rest_ids]
+    return ("Часть инструментов подключается по смыслу запроса. Если нужного нет — вызови tools_more(groups) "
+            "только с группой из списка ниже (или сразу нужный инструмент). "
+            "Сейчас можно подключить: " + "; ".join(rest) + ".\n\n")
 
 
 # ── Липкие группы диалога ────────────────────────────────────────────────────
