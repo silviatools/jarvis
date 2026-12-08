@@ -5448,6 +5448,20 @@ def _assistant_budget_slice(app: dict) -> dict:
     return (app.get("budgetByUser") or {}).get(active) or {}
 
 
+def _normalize_cooking_plan(plan) -> dict:
+    """План готовки всегда с ingredients:list — иначе UI «Готовка» падает на .length/.map."""
+    if not isinstance(plan, dict):
+        return {"ingredients": []}
+    out = dict(plan)
+    if not isinstance(out.get("ingredients"), list):
+        out["ingredients"] = []
+    return out
+
+
+def _normalize_cooking_plans(plans) -> list:
+    return [_normalize_cooking_plan(p) for p in (plans or []) if isinstance(p, dict)]
+
+
 # domain → (человеческое описание, функция чтения из app-данных). Те же
 # разделы и подписи, что в VOICE_DATA_DOMAINS в index (9).html — чтобы у
 # голосового и текстового ассистента было одно и то же меню возможностей.
@@ -5535,7 +5549,7 @@ ASSISTANT_DATA_DOMAINS = {
     "meals": ("Питание: вкладки План/Готовка/Контейнеры/Счётчик/Закупка/База продуктов — рационы, планы готовки, контейнеры для взвешивания, остаток порций, БАДы, списки покупок, свои блюда, учёт калорий по дням (план калорий по периодам, отметки опроса)",
         lambda app: {
             "meals": app.get("meals", [])[-30:],  # вкладка «План»
-            "cookingPlans": app.get("cookingPlans", [])[-30:],  # вкладка «Готовка» — отдельная сущность от meals
+            "cookingPlans": _normalize_cooking_plans(app.get("cookingPlans"))[-30:],  # вкладка «Готовка» — отдельная сущность от meals
             "containers": app.get("containers", []),  # вкладка «Контейнеры»
             "rationStock": app.get("rationStock", 0),  # вкладка «Счётчик»
             "supplements": app.get("supplements", []),
@@ -5806,6 +5820,9 @@ def create_record_generic(app: dict, collection: str, fields: dict) -> dict:
     if not reg:
         return {"error": "unknown_collection"}
     record = {**reg["create_defaults"](), **(fields or {}), "id": str(uuid.uuid4()), "updatedAt": int(time.time() * 1000)}
+    # fields модели могут затереть create_defaults ingredients:[] значением null.
+    if collection == "cookingPlans":
+        record = _normalize_cooking_plan(record)
     arr = _collection_array(app, collection)
     arr.append(record)
     _set_collection_array(app, collection, arr)
@@ -5819,7 +5836,10 @@ def update_record_generic(app: dict, collection: str, record_id: str, patch: dic
     arr = _collection_array(app, collection)
     for i, r in enumerate(arr):
         if r.get("id") == record_id:
-            arr[i] = {**r, **(patch or {}), "id": record_id, "updatedAt": int(time.time() * 1000)}
+            row = {**r, **(patch or {}), "id": record_id, "updatedAt": int(time.time() * 1000)}
+            if collection == "cookingPlans":
+                row = _normalize_cooking_plan(row)
+            arr[i] = row
             _set_collection_array(app, collection, arr)
             return {"ok": True}
     return {"error": "not_found"}
@@ -5998,9 +6018,13 @@ def kanban_toggle_subtask(app: dict, task_id: str, subtask_id: str, done) -> dic
 # не подходят под общий create/update/delete_record (та же причина, что у
 # канбана) — свои функции поверх найденного плана.
 def _find_cooking_plan(app: dict, plan_id: str):
-    for p in app.get("cookingPlans") or []:
-        if p.get("id") == plan_id:
-            return p
+    plans = app.setdefault("cookingPlans", [])
+    for i, p in enumerate(plans):
+        if isinstance(p, dict) and p.get("id") == plan_id:
+            # Чиним ingredients на месте, чтобы дальнейшие мутации не падали
+            # и в jarvis_app_data.json не оставался null.
+            plans[i] = _normalize_cooking_plan(p)
+            return plans[i]
     return None
 
 
