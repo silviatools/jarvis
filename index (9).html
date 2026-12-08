@@ -2595,6 +2595,16 @@ const normalizeMeal = (meal) => ({
   dinner: normalizeMealSection(meal.dinner),
 });
 
+// План готовки всегда держит ingredients как массив — иначе вкладка «Готовка»
+// падает на .length/.map, а React роняет всё дерево: в JSON план есть, на
+// экране пусто, кажется, что «не сохранилось в БД». create_record мог затереть
+// дефолт [] полем ingredients:null из ответа модели.
+const normalizeCookingPlan = (plan) => ({
+  ...plan,
+  ingredients: Array.isArray(plan?.ingredients) ? plan.ingredients : [],
+});
+const normalizeCookingPlans = (list) => (Array.isArray(list) ? list : []).map(normalizeCookingPlan);
+
 const round1 = (v) => Math.round(v * 10) / 10;
 
 // qty — количество в выбранной единице (граммы либо штуки); для штук нужен
@@ -3816,6 +3826,20 @@ function App() {
       setData(d => ({ ...d, meals: (d.meals || []).map(m => isLegacy(m) ? normalizeMeal(m) : m) }));
     }
   }, [data.meals]);
+
+  // Планы готовки с ingredients не-массивом (null / отсутствует) роняют вкладку
+  // «Готовка». Чиним в данных и пушим через обычный /api/data sync.
+  useEffect(() => {
+    const list = data.cookingPlans || [];
+    if (list.some(p => !Array.isArray(p?.ingredients))) {
+      setData(d => ({
+        ...d,
+        cookingPlans: (d.cookingPlans || []).map(p =>
+          Array.isArray(p?.ingredients) ? p : { ...normalizeCookingPlan(p), updatedAt: Date.now() }
+        ),
+      }));
+    }
+  }, [data.cookingPlans]);
 
   // Разовая миграция со старой единой пары voiceProvider/voiceApiKey/voiceModel
   // в отдельные наборы ключей ИИ (aiPresets/aiAssignments) — см. ensureAiPresets.
@@ -13051,10 +13075,11 @@ function CookingView({ data, setData }) {
   const [editing, setEditing] = useState(null);
   const [expanded, setExpanded] = useState(null);
 
-  const plans = data.cookingPlans || [];
+  // Нормализуем на чтении: битый ingredients не должен ронять вкладку.
+  const plans = normalizeCookingPlans(data.cookingPlans);
 
   const save = (plan) => {
-    plan = { ...plan, updatedAt: Date.now() };
+    plan = normalizeCookingPlan({ ...plan, updatedAt: Date.now() });
     setData(d => {
       const list = d.cookingPlans || [];
       const exists = list.find(p => p.id === plan.id);
@@ -13077,7 +13102,7 @@ function CookingView({ data, setData }) {
   const updateActual = (planId, ingId, field, value) => {
     setData(d => ({
       ...d,
-      cookingPlans: (d.cookingPlans || []).map(p =>
+      cookingPlans: normalizeCookingPlans(d.cookingPlans).map(p =>
         p.id !== planId ? p : {
           ...p,
           updatedAt: Date.now(),
@@ -13096,17 +13121,20 @@ function CookingView({ data, setData }) {
     createdAt: new Date().toISOString(),
   });
 
-  const duplicate = (plan) => setEditing({
-    id: crypto.randomUUID(),
-    name: plan.name ? `${plan.name} (копия)` : '',
-    ingredients: plan.ingredients.map(i => ({
-      ...i,
+  const duplicate = (plan) => {
+    const src = normalizeCookingPlan(plan);
+    setEditing({
       id: crypto.randomUUID(),
-      actualRaw: null,
-      actualCooked: null,
-    })),
-    createdAt: new Date().toISOString(),
-  });
+      name: src.name ? `${src.name} (копия)` : '',
+      ingredients: src.ingredients.map(i => ({
+        ...i,
+        id: crypto.randomUUID(),
+        actualRaw: null,
+        actualCooked: null,
+      })),
+      createdAt: new Date().toISOString(),
+    });
+  };
 
   return (
     <div className="space-y-4">
@@ -13267,9 +13295,9 @@ function CookingView({ data, setData }) {
 }
 
 function CookingPlanModal({ plan, isNew, onSave, onClose }) {
-  const [form, setForm] = useState({
-    ...plan,
-    ingredients: plan.ingredients.map(i => ({ ...i })),
+  const [form, setForm] = useState(() => {
+    const base = normalizeCookingPlan(plan);
+    return { ...base, ingredients: base.ingredients.map(i => ({ ...i })) };
   });
 
   const addIngredient = () => {
@@ -17255,7 +17283,7 @@ const VOICE_DATA_DOMAINS = {
     label: 'Питание: вкладки План/Готовка/Контейнеры/Счётчик/Закупка — рационы, планы готовки, контейнеры для взвешивания, остаток порций, БАДы, списки покупок, учёт калорий по дням (план калорий по периодам, отметки опроса)',
     get: d => ({
       meals: (d.meals || []).slice(-30), // вкладка «План»
-      cookingPlans: (d.cookingPlans || []).slice(-30), // вкладка «Готовка» — отдельная сущность от meals, не путать
+      cookingPlans: normalizeCookingPlans(d.cookingPlans).slice(-30), // вкладка «Готовка» — отдельная сущность от meals, не путать
       containers: d.containers || [], // вкладка «Контейнеры»
       rationStock: d.rationStock ?? 0, // вкладка «Счётчик»
       supplements: d.supplements || [],
@@ -17484,10 +17512,16 @@ const WRITE_REGISTRY = {
   },
 };
 
+function sanitizeCookingPlanRecord(record) {
+  if (!record || typeof record !== 'object') return record;
+  return normalizeCookingPlan(record);
+}
+
 function createRecordGeneric(data, collectionKey, fields) {
   const reg = WRITE_REGISTRY[collectionKey];
   if (!reg) return { data, error: 'unknown_collection' };
-  const record = { ...reg.createDefaults(), ...(fields || {}), id: crypto.randomUUID() };
+  let record = { ...reg.createDefaults(), ...(fields || {}), id: crypto.randomUUID() };
+  if (collectionKey === 'cookingPlans') record = sanitizeCookingPlanRecord(record);
   const arr = getCollectionArray(data, collectionKey);
   return { data: setCollectionArray(data, collectionKey, [...arr, record]), record };
 }
@@ -17497,7 +17531,12 @@ function updateRecordGeneric(data, collectionKey, id, patch) {
   if (!reg) return { data, error: 'unknown_collection' };
   const arr = getCollectionArray(data, collectionKey);
   if (!arr.some(r => r.id === id)) return { data, error: 'not_found' };
-  const next = arr.map(r => r.id === id ? { ...r, ...(patch || {}), id: r.id } : r);
+  const next = arr.map(r => {
+    if (r.id !== id) return r;
+    let row = { ...r, ...(patch || {}), id: r.id };
+    if (collectionKey === 'cookingPlans') row = sanitizeCookingPlanRecord(row);
+    return row;
+  });
   return { data: setCollectionArray(data, collectionKey, next) };
 }
 
@@ -17633,10 +17672,10 @@ function kanbanToggleSubtask(data, taskId, subtaskId, done) {
 // ── Ингредиенты плана готовки: вложены в cookingPlans[].ingredients, поэтому
 // не подходят под общий create/update/delete_record (та же причина, что у
 // канбана) — свои функции поверх найденного плана.
-const findCookingPlan = (data, planId) => (data.cookingPlans || []).find(p => p.id === planId) || null;
+const findCookingPlan = (data, planId) => normalizeCookingPlans(data.cookingPlans).find(p => p.id === planId) || null;
 
 const patchCookingPlan = (data, planId, mutate) => {
-  const plans = data.cookingPlans || [];
+  const plans = normalizeCookingPlans(data.cookingPlans);
   if (!plans.some(p => p.id === planId)) return { data, error: 'plan_not_found' };
   return { data: { ...data, cookingPlans: plans.map(p => p.id === planId ? { ...mutate(p), updatedAt: Date.now() } : p) } };
 };
@@ -17647,14 +17686,14 @@ function cookingPlanAddIngredient(data, planId, fields) {
     id: crypto.randomUUID(), name: '', portions: '', portionSize: '',
     actualRaw: null, actualCooked: null, ...fields,
   };
-  const result = patchCookingPlan(data, planId, p => ({ ...p, ingredients: [...(p.ingredients || []), ingredient] }));
+  const result = patchCookingPlan(data, planId, p => ({ ...p, ingredients: [...p.ingredients, ingredient] }));
   return { ...result, ingredient };
 }
 
 function cookingPlanUpdateIngredient(data, planId, ingredientId, patch) {
   const plan = findCookingPlan(data, planId);
   if (!plan) return { data, error: 'plan_not_found' };
-  if (!(plan.ingredients || []).some(i => i.id === ingredientId)) return { data, error: 'ingredient_not_found' };
+  if (!plan.ingredients.some(i => i.id === ingredientId)) return { data, error: 'ingredient_not_found' };
   return patchCookingPlan(data, planId, p => ({
     ...p, ingredients: p.ingredients.map(i => i.id === ingredientId ? { ...i, ...patch } : i),
   }));
@@ -17663,7 +17702,7 @@ function cookingPlanUpdateIngredient(data, planId, ingredientId, patch) {
 function cookingPlanDeleteIngredient(data, planId, ingredientId) {
   const plan = findCookingPlan(data, planId);
   if (!plan) return { data, error: 'plan_not_found' };
-  if (!(plan.ingredients || []).some(i => i.id === ingredientId)) return { data, error: 'ingredient_not_found' };
+  if (!plan.ingredients.some(i => i.id === ingredientId)) return { data, error: 'ingredient_not_found' };
   return patchCookingPlan(data, planId, p => ({ ...p, ingredients: p.ingredients.filter(i => i.id !== ingredientId) }));
 }
 
