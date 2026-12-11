@@ -412,6 +412,71 @@ class GetDataPackTests(unittest.TestCase):
         bad = jarvis.execute_assistant_tool("get_data", {"domain": "budget", "section": "nope"}, app, "", False)
         self.assertEqual(bad.get("error"), "unknown_section")
 
+    def test_full_health_events_pages_beyond_soft_pack(self):
+        """Полная история health/events: не summary-only; пагинация отдаёт все записи целиком."""
+        secret = "СЕКРЕТНОЕ_ДАВЛЕНИЕ_142_90"
+        events = []
+        for i in range(180):
+            events.append({
+                "id": f"he{i}", "type": "study", "date": f"2025-{(i % 12) + 1:02d}-{(i % 27) + 1:02d}",
+                "title": f"АД {i}", "metrics": [{"name": "АД", "value": f"{100 + (i % 40)}/60", "unit": "мм рт.ст."}],
+                "note": (secret + " ") if i == 17 else f"замер {i} " + ("x" * 120),
+            })
+        app = {"healthEvents": events, "healthConditions": [{"id": "c1", "title": "наблюдение"}],
+               "telegramSkills": {}, "settings": {}}
+        soft = jarvis.execute_assistant_tool("get_data", {"domain": "health"}, app, "", False)
+        self.assertTrue(soft.get("truncated") or soft.get("summary") or soft.get("next_offset") is not None
+                        or len(json.dumps(soft, ensure_ascii=False)) <= jarvis._GET_DATA_SOFT_CHARS + 800)
+
+        seen, offset = [], 0
+        for _ in range(40):
+            page = jarvis.execute_assistant_tool(
+                "get_data",
+                {"domain": "health", "section": "events", "full": True, "offset": offset, "limit": 25},
+                app, "", False,
+            )
+            self.assertFalse(page.get("summary"), page)
+            self.assertIn("events", page)
+            self.assertGreater(len(page["events"]), 0)
+            for ev in page["events"]:
+                self.assertIn("id", ev)
+                self.assertIn("metrics", ev)  # полная запись, не только подпись из summary
+                seen.append(ev["id"])
+            nxt = page.get("next_offset")
+            if nxt is None:
+                break
+            self.assertGreater(nxt, offset)
+            offset = nxt
+        self.assertEqual(len(seen), 180)
+        self.assertEqual(set(seen), {f"he{i}" for i in range(180)})
+        # Секрет из середины журнала обязан быть достижим (раньше hard-cap/soft pack отрезали)
+        mid = jarvis.execute_assistant_tool(
+            "get_data",
+            {"domain": "health", "section": "events", "full": True, "offset": 180 - 18, "limit": 5},
+            app, "", False,
+        )
+        self.assertTrue(any(secret in json.dumps(e, ensure_ascii=False) for e in mid["events"]))
+        # Схема подсказывает full/offset
+        tool = next(t for t in jarvis.ASSISTANT_TOOLS if t["name"] == "get_data")
+        self.assertIn("full", tool["input_schema"]["properties"])
+        self.assertIn("offset", tool["input_schema"]["properties"])
+        self.assertIn("full:true", tool["description"])
+
+    def test_health_full_is_not_summary_only_mode(self):
+        """Даже при огромных событиях full не скатывается в единственный режим summary без записей."""
+        huge = [{"id": f"h{i}", "type": "visit", "title": f"v{i}", "note": "N" * 4000,
+                 "metrics": [{"name": "АД", "value": "120/80"}]} for i in range(30)]
+        app = {"healthEvents": huge, "healthConditions": [], "telegramSkills": {}, "settings": {}}
+        page = jarvis.execute_assistant_tool(
+            "get_data", {"domain": "health", "section": "events", "full": True}, app, "", False)
+        self.assertNotEqual(page.get("summary"), True)
+        self.assertIn("events", page)
+        self.assertGreaterEqual(len(page["events"]), 1)
+        self.assertIn("metrics", page["events"][0])
+        if page.get("truncated"):
+            self.assertIsNotNone(page.get("next_offset"))
+            self.assertIn("full:true", (page.get("hint") or ""))
+
 
 class PrefixTests(LoopBase):
     def prefixes(self):

@@ -5479,7 +5479,7 @@ ASSISTANT_DATA_DOMAINS = {
              "Создавать, править и удалять разрешение — только parking_permit_create/update/cancel, не через заметки автомобиля и не через create_record",
         lambda app: {
             "cars": [c for c in app.get("cars", []) if not c.get("archived")],
-            "serviceRecords": app.get("serviceRecords", [])[-150:],
+            "serviceRecords": app.get("serviceRecords", []),
             "permits": cars_parking.for_assistant(),
         }),
     "health": ("Здоровье: эпизоды (случаи болезни) и хронические состояния, события — визиты, исследования с показателями и нормами, "
@@ -5487,7 +5487,7 @@ ASSISTANT_DATA_DOMAINS = {
         lambda app: {
             "conditions": app.get("healthConditions", []),
             "events": [{**e, "source": {k: v for k, v in (e.get("source") or {}).items() if k not in ("text", "hashes")}}
-                       for e in app.get("healthEvents", [])[-150:]],
+                       for e in app.get("healthEvents", [])],
         }),
     "budget": ("Бюджет активного пользователя: вкладки По месяцу/ДДС/Накопления/Постоянные/Спортпит/Долги/Планы — план и факт по категориям и доходам, расходы, доходы, долги, накопления, ДДС, регулярные платежи, спортпит, заметки по месяцам, именные планы (поездки/мероприятия)",
         lambda app: {
@@ -5499,15 +5499,15 @@ ASSISTANT_DATA_DOMAINS = {
             "incomeSources": _assistant_budget_slice(app).get("budgetIncomeSources", []),
             "incomeValues": _assistant_budget_slice(app).get("budgetIncomeValues", {}),
             "incomeFactValues": _assistant_budget_slice(app).get("budgetIncomeFactValues", {}),
-            "expenses": _assistant_budget_slice(app).get("budgetExpenses", [])[-200:],
-            "savingsTransactions": _assistant_budget_slice(app).get("savingsTransactions", [])[-100:],
+            "expenses": _assistant_budget_slice(app).get("budgetExpenses", []),
+            "savingsTransactions": _assistant_budget_slice(app).get("savingsTransactions", []),
             "recurring": _assistant_budget_slice(app).get("budgetRecurring", []),
             "supplements": _assistant_budget_slice(app).get("budgetSupplements", []),
             "supplementAssignments": _assistant_budget_slice(app).get("budgetSupplementAssignments", {}),
             "debts": _assistant_budget_slice(app).get("budgetDebts", []),
-            "debtTransactions": _assistant_budget_slice(app).get("debtTransactions", [])[-100:],
+            "debtTransactions": _assistant_budget_slice(app).get("debtTransactions", []),
             "cashflowAccounts": _assistant_budget_slice(app).get("budgetCashflowAccounts", []),
-            "cashflowOps": _assistant_budget_slice(app).get("budgetCashflowOps", [])[-200:],
+            "cashflowOps": _assistant_budget_slice(app).get("budgetCashflowOps", []),
             "monthlyNotes": _assistant_budget_slice(app).get("budgetMonthlyNotes", []),
             "plans": _assistant_budget_slice(app).get("budgetPlans", []),
         }),
@@ -5524,7 +5524,7 @@ ASSISTANT_DATA_DOMAINS = {
     "gym": ("GYM: программы, дни, упражнения, журнал тренировок",
         lambda app: {
             "programs": app.get("gymPrograms", []), "days": app.get("gymDays", []),
-            "exercises": app.get("gymExercises", []), "sessions": app.get("gymSessions", [])[-40:],
+            "exercises": app.get("gymExercises", []), "sessions": app.get("gymSessions", []),
         }),
     "study": ("Учёба: предметы (столбцы канбана, с заметкой note о предмете/преподавателе) и задания в них (status: todo|doing|done, due YYYY-MM-DD, kind: hw|test|exam|project|lab|read|present|other, important, subtasks, note — описание задачи, comments — комментарии пользователя, attachments — вложения). journal — журнал предмета: факты, текущие баллы (points, pointsMax, need, passed — промежуточно сдал или нет, finalPassed — сдал окончательно, предмет закрыт) и зачёты (date, place, format, deadline, note); править его инструментами study_journal_*",
         lambda app: {
@@ -5548,8 +5548,8 @@ ASSISTANT_DATA_DOMAINS = {
         }),
     "meals": ("Питание: вкладки План/Готовка/Контейнеры/Счётчик/Закупка/База продуктов — рационы, планы готовки, контейнеры для взвешивания, остаток порций, БАДы, списки покупок, свои блюда, учёт калорий по дням (план калорий по периодам, отметки опроса)",
         lambda app: {
-            "meals": app.get("meals", [])[-30:],  # вкладка «План»
-            "cookingPlans": _normalize_cooking_plans(app.get("cookingPlans"))[-30:],  # вкладка «Готовка» — отдельная сущность от meals
+            "meals": app.get("meals", []),  # вкладка «План»; большой журнал — section/limit/offset или full:true
+            "cookingPlans": _normalize_cooking_plans(app.get("cookingPlans")),  # вкладка «Готовка» — отдельная сущность от meals
             "containers": app.get("containers", []),  # вкладка «Контейнеры»
             "rationStock": app.get("rationStock", 0),  # вкладка «Счётчик»
             "supplements": app.get("supplements", []),
@@ -5557,7 +5557,7 @@ ASSISTANT_DATA_DOMAINS = {
             # dietPlans — план калорий по периодам, dietOptions — варианты опроса
             # (mode fixed — kcal, plan — план на дату + delta;
             # archived — вариант в архиве: в опрос не попадает, история остаётся).
-            "dietLog": diet_log_for_assistant(app), "dietPlans": app.get("dietPlans", []),
+            "dietLog": diet_log_for_assistant(app, limit=0), "dietPlans": app.get("dietPlans", []),
             "dietOptions": diet_options(app, include_archived=True), "shoppingLists": app.get("shoppingLists", []),
             # вкладка «База продуктов» → «Мои блюда»: свои блюда из продуктов
             # статичного справочника (foods_data.py), КБЖУ на 100г — сумма ингредиентов
@@ -5568,7 +5568,7 @@ ASSISTANT_DATA_DOMAINS = {
         }),
     "body": ("Тело: история замеров и веса, режимы (диета/тренировки), целевые значения",
         lambda app: {
-            "entries": app.get("bodyEntries", [])[-60:],
+            "entries": app.get("bodyEntries", []),
             "modes": app.get("bodyModes", []), "activeModeId": app.get("activeBodyModeId"),
             "fieldTargets": app.get("bodyFieldTargets", {}), "progressStartDate": app.get("bodyProgressStartDate", ""),
         }),
@@ -5586,7 +5586,7 @@ ASSISTANT_DATA_DOMAINS = {
     "checklist": ("Ежедневный чек-лист: поля и журнал ответов",
         lambda app: {
             "fields": [f for f in app.get("dailyChecklistFields", []) if not f.get("archived")],
-            "log": app.get("dailyChecklistLog", [])[-30:],
+            "log": app.get("dailyChecklistLog", []),
         }),
 }
 
@@ -6093,9 +6093,11 @@ def log_diet_compliance(app: dict, date: str, option: str | None = None, kcal=No
 
 
 def diet_log_for_assistant(app: dict, limit: int = 60) -> list:
-    """Последние записи с уже посчитанными калориями и планом на дату."""
+    """Записи с уже посчитанными калориями и планом на дату. limit=0 — все; иначе хвост."""
     log = sorted((e for e in app.get("dietLog", []) if isinstance(e, dict) and e.get("date")),
-                 key=lambda e: e["date"])[-limit:]
+                 key=lambda e: e["date"])
+    if limit and limit > 0:
+        log = log[-limit:]
     return [{"date": e["date"], "label": diet_entry_label(e), "kcal": diet_entry_kcal(app, e),
              "planKcal": diet_plan_for(app, e["date"])} for e in log]
 
@@ -6116,15 +6118,62 @@ def log_checklist_answer(app: dict, date: str, field_id: str, option: str) -> di
 # Мягкий потолок ответа get_data: цикл всё равно режет по resultMaxChars (30k), но ужатый ответ
 # дешевле на следующих шагах. Полные файлы/вложения этим путём не ходят.
 _GET_DATA_SOFT_CHARS = 16000
+# Потолок одной «страницы» полного чтения — чуть ниже resultMaxChars, чтобы JSON не резался посередине.
+_GET_DATA_PAGE_CHARS = 28000
+_GET_DATA_FULL_HINT = ("Для полной истории: full:true и section=<ключ> (например events у health); "
+                       "если есть next_offset — повтори с тем же section/limit и offset=next_offset.")
 
 
 def _limit_lists(value, limit: int):
     """Оставляет хвост у списков (свежие записи обычно в конце)."""
     if isinstance(value, list):
-        return value[-limit:]
+        return value[-limit:] if limit > 0 else value
     if isinstance(value, dict):
         return {k: _limit_lists(v, limit) for k, v in value.items()}
     return value
+
+
+def _slice_list_from_end(items: list, limit: int, offset: int = 0):
+    """Срез с хвоста: offset=0 — самые новые; offset+=returned — более старые. → chunk, total, next_offset."""
+    total = len(items)
+    off = max(0, int(offset or 0))
+    if off >= total:
+        return [], total, None
+    lim = total - off if limit is None or limit <= 0 else max(1, int(limit))
+    end = total - off
+    start = max(0, end - lim)
+    chunk = items[start:end]
+    next_off = off + len(chunk) if start > 0 else None
+    return chunk, total, next_off
+
+
+def _page_lists(value, limit: int, offset: int = 0):
+    """Пагинация всех списков в value. → (sliced, paging_meta|None)."""
+    if isinstance(value, list):
+        chunk, total, next_off = _slice_list_from_end(value, limit, offset)
+        meta = {"total": total, "offset": max(0, int(offset or 0)), "returned": len(chunk), "next_offset": next_off}
+        return chunk, meta
+    if isinstance(value, dict):
+        out, meta = {}, {}
+        for k, v in value.items():
+            if isinstance(v, list):
+                chunk, total, next_off = _slice_list_from_end(v, limit, offset)
+                out[k] = chunk
+                if next_off is not None or len(chunk) < total:
+                    meta[k] = {"total": total, "offset": max(0, int(offset or 0)),
+                               "returned": len(chunk), "next_offset": next_off}
+            else:
+                out[k] = v
+        return out, (meta or None)
+    return value, None
+
+
+def _list_totals(value) -> dict:
+    if isinstance(value, list):
+        return {"_": len(value)}
+    if isinstance(value, dict):
+        return {k: len(v) for k, v in value.items() if isinstance(v, list)}
+    return {}
 
 
 def _summarize_value(value, depth=0):
@@ -6148,23 +6197,93 @@ def _summarize_value(value, depth=0):
     return str(value)[:120]
 
 
+def _paging_next(paging):
+    if not isinstance(paging, dict):
+        return None
+    if "next_offset" in paging:
+        return paging.get("next_offset")
+    for v in paging.values():
+        if isinstance(v, dict) and v.get("next_offset") is not None:
+            return v["next_offset"]
+    return None
+
+
+def _wrap_get_data(domain: str, data, *, truncated: bool = False, orig_chars: int = None,
+                   paging=None, hint: str = None):
+    """Единая обёртка: paging/hint/truncated не теряют полные записи внутри data."""
+    if isinstance(data, dict):
+        out = dict(data)
+    else:
+        out = {"data": data}
+    out["domain"] = domain
+    if truncated:
+        out["truncated"] = True
+    if orig_chars is not None:
+        out["orig_chars"] = orig_chars
+    if paging:
+        out["paging"] = paging
+        nxt = _paging_next(paging)
+        if nxt is not None:
+            out["next_offset"] = nxt
+    if hint:
+        out["hint"] = hint
+    return out
+
+
+def _fit_full_page(domain: str, data, offset: int = 0, limit: int = None, page_chars: int = None):
+    """Полные записи без summary: подгоняет размер страницы, отдаёт next_offset если хвост не влез."""
+    page_chars = _GET_DATA_PAGE_CHARS if page_chars is None else page_chars
+    totals = _list_totals(data)
+    max_len = max(totals.values()) if totals else 0
+    if not max_len:
+        raw = json.dumps(data, ensure_ascii=False, default=str)
+        over = len(raw) > page_chars
+        return _wrap_get_data(domain, data, truncated=over,
+                              orig_chars=len(raw) if over else None,
+                              hint=_GET_DATA_FULL_HINT if over else None)
+
+    avail = max(0, max_len - max(0, offset))
+    if avail <= 0:
+        sliced, paging = _page_lists(data, 1, offset)
+        return _wrap_get_data(domain, sliced, truncated=True, paging=paging, hint=_GET_DATA_FULL_HINT)
+
+    start_lim = avail if limit is None or limit <= 0 else min(avail, max(1, int(limit)))
+    chosen = None
+    candidates = [start_lim] + [n for n in (200, 100, 50, 25, 10, 5, 3, 2, 1) if n < start_lim]
+    for lim in candidates:
+        sliced, paging = _page_lists(data, lim, offset)
+        raw = json.dumps(sliced, ensure_ascii=False, default=str)
+        chosen = (sliced, paging, len(raw), lim)
+        if len(raw) <= page_chars:
+            break
+    sliced, paging, raw_len, lim = chosen
+    truncated = bool(_paging_next(paging) is not None or raw_len > page_chars)
+    hint = None
+    if truncated:
+        hint = (_GET_DATA_FULL_HINT if lim > 1 or raw_len <= page_chars
+                else "Даже одна запись не влезает в лимит ответа — сузь section.")
+    return _wrap_get_data(domain, sliced, truncated=truncated,
+                          orig_chars=raw_len if truncated else None,
+                          paging=paging, hint=hint)
+
+
 def _pack_get_data(domain: str, data, soft: int = None):
-    """Под лимитом возвращает данные как раньше (list/dict). Сверх — ужимает и оборачивает."""
+    """Под лимитом возвращает данные как раньше (list/dict). Сверх — ужимает, оставляя полные записи."""
     soft = _GET_DATA_SOFT_CHARS if soft is None else soft
     raw = json.dumps(data, ensure_ascii=False, default=str)
     if len(raw) <= soft:
         return data
-    trimmed = _limit_lists(data, 40)
-    raw2 = json.dumps(trimmed, ensure_ascii=False, default=str)
-    if len(raw2) <= soft:
-        if isinstance(trimmed, dict):
-            return {**trimmed, "truncated": True, "orig_chars": len(raw),
-                    "hint": "Ответ ужат по размеру. Для обзора — summary:true; для подраздела — section; меньше строк — limit."}
-        return {"domain": domain, "data": trimmed, "truncated": True, "orig_chars": len(raw),
-                "hint": "Ответ ужат по размеру. Для обзора — summary:true; меньше строк — limit."}
+    for lim in (40, 20, 10, 5, 3, 2, 1):
+        trimmed, paging = _page_lists(data, lim, 0)
+        raw2 = json.dumps(trimmed, ensure_ascii=False, default=str)
+        if len(raw2) <= soft or lim == 1:
+            hint = ("Ответ ужат по размеру. Для обзора — summary:true; "
+                    f"для полной истории — {_GET_DATA_FULL_HINT}")
+            return _wrap_get_data(domain, trimmed, truncated=True, orig_chars=len(raw),
+                                  paging=paging, hint=hint)
     return {"domain": domain, "summary": True, "truncated": True, "orig_chars": len(raw),
             "data": _summarize_value(data),
-            "hint": "Полные данные слишком большие. Вызови get_data с summary:true или section/limit по нужному куску."}
+            "hint": f"Полные данные слишком большие. {_GET_DATA_FULL_HINT} Либо summary:true для обзора."}
 
 
 def _assistant_get_data(app: dict, inp: dict) -> dict:
@@ -6180,11 +6299,24 @@ def _assistant_get_data(app: dict, inp: dict) -> dict:
         if section not in data:
             return {"error": "unknown_section", "sections": list(data.keys())}
         data = {section: data[section]}
-    limit = inp.get("limit")
-    if isinstance(limit, (int, float)) and not isinstance(limit, bool):
-        data = _limit_lists(data, max(1, min(200, int(limit))))
     if inp.get("summary") is True:
         return {"domain": domain, "summary": True, "data": _summarize_value(data)}
+
+    full = inp.get("full") is True
+    offset_raw, limit_raw = inp.get("offset"), inp.get("limit")
+    offset = 0
+    if isinstance(offset_raw, (int, float)) and not isinstance(offset_raw, bool):
+        offset = max(0, int(offset_raw))
+    limit = None
+    if isinstance(limit_raw, (int, float)) and not isinstance(limit_raw, bool):
+        limit = max(1, min(500, int(limit_raw)))
+
+    # Явный полный доступ или постраничное чтение — без summary-ужатия.
+    if full or offset or (limit is not None and section):
+        return _fit_full_page(domain, data, offset=offset, limit=limit)
+
+    if limit is not None:
+        data = _limit_lists(data, limit)
     return _pack_get_data(domain, data)
 
 
@@ -6193,8 +6325,9 @@ ASSISTANT_TOOLS = [
         "name": "get_data",
         "description": ("Прочитать актуальные данные пользователя из одного раздела. Перед ответом по разделу — всегда этот инструмент, не по памяти. "
                         "Большие разделы (budget, meals, health, planner, camping, gym) по умолчанию могут вернуться ужатыми: "
-                        "для обзора передай summary:true; для одного подраздела dict — section (ключ из ответа); "
-                        "limit — сколько последних элементов списков оставить."),
+                        "для обзора — summary:true; для одного подраздела — section; limit — сколько последних элементов. "
+                        "История / все записи / полный раздел — full:true и section (например health + section=events); "
+                        "если в ответе есть next_offset — повтори с offset=next_offset, пока не кончится."),
         "input_schema": {
             "type": "object",
             "properties": {
@@ -6203,9 +6336,13 @@ ASSISTANT_TOOLS = [
                 "summary": {"type": "boolean",
                             "description": "true — краткое резюме: счётчики и короткие подписи, без полных журналов."},
                 "section": {"type": "string",
-                            "description": "Ключ подраздела, если домен возвращает объект (например expenses у budget)."},
+                            "description": "Ключ подраздела, если домен возвращает объект (например events у health, expenses у budget)."},
                 "limit": {"type": "integer",
-                          "description": "Сколько последних элементов оставить в каждом списке (1–200)."},
+                          "description": "Сколько последних элементов оставить в каждом списке (1–500). С full/offset — размер страницы."},
+                "offset": {"type": "integer",
+                           "description": "Сдвиг от конца списка для пагинации полной истории (0 — самые новые). Бери из next_offset."},
+                "full": {"type": "boolean",
+                         "description": "true — полный доступ к разделу/section без summary-ужатия; крупные журналы отдаются страницами с next_offset."},
             },
             "required": ["domain"],
         },
@@ -7939,7 +8076,8 @@ def _error_hint(name: str, inp: dict, output: dict, app: dict, tool_names: set, 
     if name.startswith("max_") and ("ограничил" in err or "подождите" in err.lower()):
         return "MAX ограничил частоту. Не повторяй тот же max_read_messages сразу — сделай паузу или возьми другой чат."
     if name == "get_data" and (output.get("truncated") or "ужат" in err.lower()):
-        return "Сузь чтение: summary:true, section=<ключ подраздела> или limit=N."
+        return ("Полная история: full:true и section=<ключ>; если есть next_offset — повтори с offset. "
+                "Для обзора — summary:true; для короткого хвоста — limit=N.")
     if err == "unknown_section":
         return "section — один из ключей: " + ", ".join(str(x) for x in (output.get("sections") or [])[:40]) + "."
     return ""
@@ -8331,7 +8469,9 @@ class _TurnState:
         lim = self.loop["resultMaxChars"]
         if lim and len(s) > lim and not _NO_TRUNC_TOOL.search(name or ""):
             n = len(s)
-            s = s[:lim] + f" …[РЕЗУЛЬТАТ ОБРЕЗАН: показано {lim} из {n} знаков — сузь запрос: период, фильтр или конкретный раздел]"
+            tip = ("сузь запрос: period/фильтр/раздел" if name != "get_data"
+                   else "get_data: full:true + section, дальше offset=next_offset")
+            s = s[:lim] + f" …[РЕЗУЛЬТАТ ОБРЕЗАН: показано {lim} из {n} знаков — {tip}]"
             self.out["trunc"] += 1
         self.res_chars += len(s)
         return s
