@@ -36748,7 +36748,9 @@ function CampingPackingEditor({ catalogItems, categories, initial, onSave, onClo
         </div>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      {/* Desktop: правая колонка sticky — сумки и «Без сумки» не уезжают при длинном списке вещей.
+          Mobile: одна колонка как раньше; назначение — лист «Куда положить» / плашка снизу. */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 lg:items-start">
         {/* Вещи */}
         <div className="bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-4 min-h-[200px]">
           <div className="text-xs uppercase tracking-wider text-[var(--text-subtle)] mb-3">Вещи по категориям</div>
@@ -36825,9 +36827,12 @@ function CampingPackingEditor({ catalogItems, categories, initial, onSave, onClo
         </div>
 
         {/* Сумки + зона «без сумки» */}
-        <div className="space-y-3">
+        <div
+          className="space-y-3 lg:sticky lg:top-20 lg:self-start lg:max-h-[calc(100dvh-7.5rem)] lg:flex lg:flex-col lg:min-h-0"
+          data-testid="camping-packing-bags-col"
+        >
           <div
-            className={`bg-[var(--surface)] border rounded-2xl p-4 min-h-[120px] transition-all ${
+            className={`bg-[var(--surface)] border rounded-2xl p-4 min-h-[120px] transition-all lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:overscroll-contain ${
               dragOver === '__bags__' ? 'border-[var(--text)] ring-2 ring-[var(--text)]/10' : 'border-[var(--border)]'
             }`}
             onDragOver={e => { e.preventDefault(); setDragOver('__bags__'); }}
@@ -36904,7 +36909,7 @@ function CampingPackingEditor({ catalogItems, categories, initial, onSave, onClo
           </div>
 
           <div
-            className={`bg-[var(--surface)] border rounded-2xl p-4 transition-all ${
+            className={`bg-[var(--surface)] border rounded-2xl p-4 transition-all lg:flex-shrink-0 lg:max-h-[40%] lg:overflow-y-auto lg:overscroll-contain ${
               dragOver === '__loose__' ? 'border-[var(--text)] ring-2 ring-[var(--text)]/10' : 'border-dashed border-[var(--border)]'
             }`}
             onDragOver={e => { e.preventDefault(); setDragOver('__loose__'); }}
