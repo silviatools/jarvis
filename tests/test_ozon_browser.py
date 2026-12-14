@@ -188,7 +188,7 @@ class ExtensionUiTest(unittest.TestCase):
         self.page.locator('#diagnose').click()
         self.page.wait_for_function("calls.some(c=>c.type==='diagnose'&&c.shop==='ozon')")
         self.page.locator('#open').click()
-        self.page.wait_for_function("calls.some(c=>c.url==='https://www.ozon.ru/my/orderlist')")
+        self.page.wait_for_function("calls.some(c=>c.type==='open-shop'&&c.shop==='ozon')")
         self.assertFalse(self.errors, self.errors)
 
 

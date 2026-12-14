@@ -238,7 +238,10 @@ function readerFixture(text, found) {
     document: { body: { innerText: text }, querySelectorAll: () => [] },
     window: { __jarvisWbRead: { delivery: found } },
     chrome: { runtime: { onInstalled: { addListener: noop }, onStartup: { addListener: noop }, onMessage: { addListener: noop } },
-      alarms: { onAlarm: { addListener: noop } } } });
+      alarms: { onAlarm: { addListener: noop } },
+      tabs: { onRemoved: { addListener: noop } },
+      storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} },
+        session: { get: async () => ({}), set: async () => {} } } } });
   vm.runInContext(backgroundCode, context);
   return JSON.parse(JSON.stringify(vm.runInContext('readPage("delivery")', context)));
 }
@@ -259,7 +262,10 @@ test('worker polls, reads only its WB tab, uploads result and retries failed upl
   const requests = [], navigations = [];
   let jobs = [{ id: 'j1', section: 'delivery' }], failUpload = true;
   const local = {
-    get: async keys => Object.fromEntries(keys.filter(k => k in values).map(k => [k, values[k]])),
+    get: async keys => {
+      const list = keys == null ? Object.keys(values) : Array.isArray(keys) ? keys : [keys];
+      return Object.fromEntries(list.filter(k => k in values).map(k => [k, values[k]]));
+    },
     set: async data => Object.assign(values, data),
     remove: async keys => { for (const k of Array.isArray(keys) ? keys : [keys]) delete values[k]; }
   };
@@ -274,8 +280,10 @@ test('worker polls, reads only its WB tab, uploads result and retries failed upl
     },
     chrome: {
       storage: { local, session: { get: async () => ({}), set: async () => {} } },
-      tabs: { create: async options => { navigations.push(options); return { id: 7 }; },
-        reload: async () => {}, get: async () => ({ id: 7, url: result.url, status: 'loading' }) },
+      tabs: { create: async options => { navigations.push({ type: 'create', ...options }); return { id: 7 }; },
+        update: async (id, options) => { navigations.push({ type: 'update', id, ...options }); return { id }; },
+        reload: async () => {}, get: async () => ({ id: 7, url: result.url, status: 'loading' }),
+        query: async () => [], onRemoved: { addListener: noop } },
       scripting: { executeScript: async () => [{ result }] },
       runtime: { id: 'test-extension', getManifest: () => ({ version: '0.2.1' }), onInstalled: { addListener: noop }, onStartup: { addListener: noop }, onMessage: { addListener: listener => { messageListener = listener; } } },
       alarms: { onAlarm: { addListener: noop } }
@@ -290,9 +298,10 @@ test('worker polls, reads only its WB tab, uploads result and retries failed upl
   assert.equal(values.readLogs.length, 1);
   assert.equal(values.readLogs[0].trigger, 'jarvis');
   assert.equal(JSON.stringify(values.readLogs).includes('Книга'), false);
-  assert.equal(navigations.length, 1, 'retry must not read a different order snapshot');
+  assert.equal(navigations.filter(n => n.type === 'create').length, 1, 'retry must not open another WB tab');
   assert.equal(navigations[0].url, result.url);
   assert.equal(navigations[0].active, false);
+  assert.equal(values.wbTab, 7);
   for (const { options } of requests) {
     assert.equal(options.credentials, 'omit');
     assert.equal(options.redirect, 'error');
@@ -307,12 +316,51 @@ test('worker polls, reads only its WB tab, uploads result and retries failed upl
   assert.equal(values.readLogs.length, 6);
   const rejected = await vm.runInContext('readWb("https://evil.test/")', context);
   assert.equal(rejected.ok, false);
-  assert.equal(navigations.length, 1);
+  assert.equal(navigations.filter(n => n.type === 'create').length, 1);
   let acknowledgement;
   const keepPort = messageListener({ type: 'diagnose' }, { id: 'test-extension' }, reply => { acknowledgement = reply; });
   assert.equal(keepPort, false);
   assert.equal(acknowledgement.started, true, 'acknowledge before opening a tab closes the popup');
   await new Promise(resolve => setImmediate(resolve));
+  assert.equal(navigations.filter(n => n.type === 'create').length, 1, 'diagnose reuses the same WB tab');
   assert.equal(navigations.at(-1).active, true, 'manual page check can load lazy content in foreground');
   assert.equal(values.readLogs.at(-1).trigger, 'manual', 'result saved independently of popup lifetime');
+});
+
+test('WB shopTab reuses local id across delivery and archive polls', async () => {
+  const noop = () => {};
+  const values = { wbTab: 21 };
+  const creates = [];
+  const updates = [];
+  const context = vm.createContext({
+    importScripts: () => {}, URL, Date, AbortSignal, setTimeout: callback => queueMicrotask(callback),
+    chrome: {
+      storage: {
+        local: {
+          get: async keys => Object.fromEntries((Array.isArray(keys) ? keys : [keys]).filter(k => k in values).map(k => [k, values[k]])),
+          set: async data => Object.assign(values, data),
+          remove: async keys => { for (const k of Array.isArray(keys) ? keys : [keys]) delete values[k]; }
+        },
+        session: { get: async () => ({}), set: async () => {} }
+      },
+      tabs: {
+        get: async id => ({ id, url: 'https://www.wildberries.ru/lk/myorders/delivery', status: 'complete' }),
+        update: async (id, options) => { updates.push({ id, options }); return { id }; },
+        create: async options => { creates.push(options); throw new Error('must reuse'); },
+        reload: async () => {},
+        query: async () => [],
+        onRemoved: { addListener: noop }
+      },
+      runtime: { getManifest: () => ({ version: '0.6.1' }), onInstalled: { addListener: noop }, onStartup: { addListener: noop }, onMessage: { addListener: noop } },
+      alarms: { onAlarm: { addListener: noop }, create: async () => {} }
+    }
+  });
+  vm.runInContext(backgroundCode, context);
+  const first = await vm.runInContext('shopTab("wbTab", "https://www.wildberries.ru/lk/myorders/delivery", false)', context);
+  const second = await vm.runInContext('shopTab("wbTab", "https://www.wildberries.ru/lk/myorders/archive", false)', context);
+  assert.equal(first, 21);
+  assert.equal(second, 21);
+  assert.equal(creates.length, 0);
+  assert.equal(updates.at(-1).options.url, 'https://www.wildberries.ru/lk/myorders/archive');
+  assert.equal(values.wbTab, 21);
 });
