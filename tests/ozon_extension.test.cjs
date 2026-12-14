@@ -184,18 +184,24 @@ test('unknown numeric currency is not guessed; coarse lists stay usable across r
 
 test('worker sends Ozon jobs to a separate owned tab and keeps per-shop fields/logs local', async () => {
   const values = { server: 'https://jarvis.example', token: 'wbpc_test', enabled: true,
-    ozonSelectedFields: ['delivery.shipment_id'], selectedFields: ['office.wb_only'] };
-  const get = async keys => Object.fromEntries((Array.isArray(keys) ? keys : [keys]).filter(k => k in values).map(k => [k, values[k]]));
-  const writes = [], calls = [], requests = [];
+    ozonSelectedFields: ['delivery.shipment_id'], selectedFields: ['office.wb_only'], wbTab: 1 };
+  const get = async keys => {
+    const list = Array.isArray(keys) ? keys : [keys];
+    return Object.fromEntries(list.filter(k => k in values).map(k => [k, values[k]]));
+  };
+  const calls = [], requests = [];
   let job = { id: 'ozon-job', shop: 'ozon', section: 'delivery', details: true };
   const noop = () => {};
   const context = vm.createContext({ importScripts: () => {}, URL, Date, AbortSignal, console, setTimeout: callback => queueMicrotask(callback),
     fetch: async (url, options) => { requests.push({ url, body: JSON.parse(options.body) }); const next = job; if (url.endsWith('/poll')) job = null;
       return new Response(JSON.stringify(url.endsWith('/poll') ? { ok: true, job: next } : { ok: true })); },
-    chrome: { storage: { local: { get, set: async v => Object.assign(values, v), remove: async key => { delete values[key]; } },
-      session: { get: async () => ({ wbTab: 1 }), set: async v => writes.push(v) } },
+    chrome: { storage: { local: { get, set: async v => Object.assign(values, v), remove: async key => {
+        for (const k of Array.isArray(key) ? key : [key]) delete values[k];
+      } },
+      session: { get: async () => ({}), set: async () => {} } },
       tabs: { create: async options => { calls.push(options); return { id: 2 }; }, reload: async () => {},
-        get: async () => ({ id: 2, url: 'https://www.ozon.ru/my/orderlist', status: 'complete' }) },
+        get: async () => ({ id: 2, url: 'https://www.ozon.ru/my/orderlist', status: 'complete' }),
+        query: async () => [], onRemoved: { addListener: noop } },
       scripting: { executeScript: async options => { assert.equal(options.func.name, 'readOzonPage'); assert.deepEqual(plain(options.args[1]), ['delivery.shipment_id']);
         return [{ result: { ok: true, cabinet: true, url: 'https://www.ozon.ru/my/orderlist', rows: [], empty: true,
           diagnostic: { stage: 'list_read' }, fieldCatalog: [{ path: 'item.name', types: ['string'], examples: ['LOCAL-ONLY'], rows: 1 }] } }]; } },
@@ -206,7 +212,7 @@ test('worker sends Ozon jobs to a separate owned tab and keeps per-shop fields/l
   assert.deepEqual(plain(requests[0].body.capabilities), ['wb', 'ozon']);
   assert.equal(calls[0].url, 'https://www.ozon.ru/my/orderlist');
   assert.equal(calls[0].active, false);
-  assert.equal(writes[0].ozonTab, 2);
+  assert.equal(values.ozonTab, 2);
   assert.equal(values.ozonReadLogs[0].shop, 'ozon');
   assert.equal(values.readLogs, undefined);
   assert.equal(values.ozonFieldCatalog[0].examples[0], 'LOCAL-ONLY');
@@ -216,27 +222,134 @@ test('worker sends Ozon jobs to a separate owned tab and keeps per-shop fields/l
   assert.equal('diagnostic' in upload.result, false);
 });
 
-test('order checks reuse one shop tab even after it leaves the orders page', async () => {
-  const session = { ozonTab: 4 };
+function shopTabHarness({ local = {}, session = {}, tabs = {}, creates = [] } = {}) {
+  const store = { ...local };
+  const sessionStore = { ...session };
   const calls = [];
+  const removed = [];
+  let onRemoved;
+  const noop = () => {};
   const context = vm.createContext({
     importScripts: () => {}, URL, Date, AbortSignal, console, setTimeout: callback => queueMicrotask(callback),
     chrome: {
-      storage: { session: { get: async key => ({ [key]: session[key] }), set: async value => Object.assign(session, value) } },
-      tabs: {
-        get: async id => ({ id, url: 'https://www.ozon.ru/my/orderdetails/?order=1', status: 'complete' }),
-        update: async (id, options) => { calls.push({ id, options }); return { id }; },
-        create: async () => { throw new Error('new tab'); },
-        reload: async () => { throw new Error('reload'); }
+      storage: {
+        local: {
+          get: async keys => {
+            const list = keys == null ? Object.keys(store) : Array.isArray(keys) ? keys : [keys];
+            return Object.fromEntries(list.filter(k => k in store).map(k => [k, store[k]]));
+          },
+          set: async value => Object.assign(store, value),
+          remove: async key => { for (const k of Array.isArray(key) ? key : [key]) delete store[k]; }
+        },
+        session: {
+          get: async keys => {
+            const list = keys == null ? Object.keys(sessionStore) : Array.isArray(keys) ? keys : [keys];
+            return Object.fromEntries(list.filter(k => k in sessionStore).map(k => [k, sessionStore[k]]));
+          },
+          set: async value => Object.assign(sessionStore, value)
+        }
       },
-      runtime: { getManifest: () => ({ version: '0.5.1' }), onInstalled: { addListener() {} }, onStartup: { addListener() {} }, onMessage: { addListener() {} } },
-      alarms: { onAlarm: { addListener() {} }, create: async () => {} }
+      tabs: {
+        get: async id => {
+          if (typeof tabs.get === 'function') return tabs.get(id);
+          throw new Error('no tab');
+        },
+        update: async (id, options) => { calls.push({ type: 'update', id, options }); return { id }; },
+        create: async options => {
+          calls.push({ type: 'create', options });
+          if (creates.length) return creates.shift();
+          throw new Error('new tab');
+        },
+        reload: async id => { calls.push({ type: 'reload', id }); },
+        query: async options => (typeof tabs.query === 'function' ? tabs.query(options) : []),
+        onRemoved: { addListener: listener => { onRemoved = listener; } }
+      },
+      runtime: { getManifest: () => ({ version: '0.6.1' }), onInstalled: { addListener: noop }, onStartup: { addListener: noop }, onMessage: { addListener: noop } },
+      alarms: { onAlarm: { addListener: noop }, create: async () => {} }
     }
   });
   vm.runInContext(backgroundCode, context);
-  const tabId = await vm.runInContext('shopTab("ozonTab", "https://www.ozon.ru/my/orderlist", false)', context);
+  return { context, store, sessionStore, calls, removed, run: (code) => vm.runInContext(code, context),
+    closeTab: async id => {
+      if (!onRemoved) return;
+      onRemoved(id);
+      await Promise.resolve();
+      await Promise.resolve();
+    } };
+}
+
+test('order checks reuse one shop tab even after it leaves the orders page', async () => {
+  const h = shopTabHarness({
+    local: { ozonTab: 4 },
+    tabs: { get: async id => ({ id, url: 'https://www.ozon.ru/my/orderdetails/?order=1', status: 'complete' }) }
+  });
+  const tabId = await h.run('shopTab("ozonTab", "https://www.ozon.ru/my/orderlist", false)');
   assert.equal(tabId, 4);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].options.url, 'https://www.ozon.ru/my/orderlist');
-  assert.equal(session.ozonTab, 4);
+  assert.equal(h.calls.filter(c => c.type === 'create').length, 0);
+  assert.equal(h.calls[0].type, 'update');
+  assert.equal(h.calls[0].options.url, 'https://www.ozon.ru/my/orderlist');
+  assert.equal(h.store.ozonTab, 4);
+});
+
+test('poll reuse does not create a second tab for the same shop', async () => {
+  const h = shopTabHarness({
+    local: { wbTab: 9 },
+    tabs: { get: async id => ({ id, url: 'https://www.wildberries.ru/lk/myorders/delivery', status: 'complete' }) }
+  });
+  const first = await h.run('shopTab("wbTab", "https://www.wildberries.ru/lk/myorders/delivery", false)');
+  const second = await h.run('shopTab("wbTab", "https://www.wildberries.ru/lk/myorders/archive", false)');
+  assert.equal(first, 9);
+  assert.equal(second, 9);
+  assert.equal(h.calls.filter(c => c.type === 'create').length, 0);
+  assert.equal(h.store.wbTab, 9);
+  assert.equal(h.calls.filter(c => c.type === 'update').at(-1).options.url,
+    'https://www.wildberries.ru/lk/myorders/archive');
+});
+
+test('shop tab id survives session wipe and reclaims an open cabinet tab', async () => {
+  const h = shopTabHarness({
+    local: {},
+    session: {},
+    tabs: {
+      get: async id => {
+        if (id === 11) return { id, url: 'https://www.ozon.ru/my/orderlist', status: 'complete' };
+        throw new Error('missing');
+      },
+      query: async () => [{ id: 11, url: 'https://www.ozon.ru/my/orderlist' }]
+    }
+  });
+  const tabId = await h.run('shopTab("ozonTab", "https://www.ozon.ru/my/orderlist", false)');
+  assert.equal(tabId, 11);
+  assert.equal(h.calls.filter(c => c.type === 'create').length, 0);
+  assert.equal(h.store.ozonTab, 11);
+});
+
+test('closed shop tab is forgotten and the next poll may open one new tab', async () => {
+  const h = shopTabHarness({
+    local: { wbTab: 5 },
+    creates: [{ id: 15 }],
+    tabs: {
+      get: async id => {
+        if (id === 15) return { id, url: 'https://www.wildberries.ru/lk/myorders/delivery', status: 'complete' };
+        throw new Error('closed');
+      }
+    }
+  });
+  await h.closeTab(5);
+  assert.equal(h.store.wbTab, undefined);
+  const tabId = await h.run('shopTab("wbTab", "https://www.wildberries.ru/lk/myorders/delivery", false)');
+  assert.equal(tabId, 15);
+  assert.equal(h.calls.filter(c => c.type === 'create').length, 1);
+  assert.equal(h.store.wbTab, 15);
+});
+
+test('reload failure on the same cabinet URL does not open another tab', async () => {
+  const h = shopTabHarness({
+    local: { ozonTab: 3 },
+    tabs: { get: async id => ({ id, url: 'https://www.ozon.ru/my/orderlist', status: 'complete' }) }
+  });
+  h.context.chrome.tabs.reload = async () => { throw new Error('reload failed'); };
+  const tabId = await h.run('shopTab("ozonTab", "https://www.ozon.ru/my/orderlist", false)');
+  assert.equal(tabId, 3);
+  assert.equal(h.calls.filter(c => c.type === 'create').length, 0);
 });

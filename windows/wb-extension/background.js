@@ -244,22 +244,78 @@ async function readOzon(section, foreground = false, includeDetails = false) {
   } catch (_) { return finish({ ok: false, code: 'browser', diagnostic: { stage: 'browser_error' } }); }
 }
 
+// Cabinet tab ids survive service-worker and extension reloads (unlike session).
+const SHOP_TAB_URLS = {
+  wbTab: ['https://www.wildberries.ru/lk/myorders/*'],
+  ozonTab: ['https://www.ozon.ru/my/orderlist*', 'https://www.ozon.ru/my/orderdetails*']
+};
+
+async function loadShopTabId(storageKey) {
+  const local = await chrome.storage.local.get(storageKey);
+  if (Number.isInteger(local[storageKey])) return local[storageKey];
+  // One-shot migrate from the older session-only store.
+  try {
+    const previous = await chrome.storage.session.get(storageKey);
+    if (Number.isInteger(previous[storageKey])) {
+      await chrome.storage.local.set({ [storageKey]: previous[storageKey] });
+      return previous[storageKey];
+    }
+  } catch (_) { /* session may be unavailable */ }
+  return undefined;
+}
+
+async function reclaimShopTab(storageKey) {
+  const patterns = SHOP_TAB_URLS[storageKey];
+  if (!patterns) return undefined;
+  try {
+    const tabs = await chrome.tabs.query({ url: patterns });
+    const id = tabs.find(tab => Number.isInteger(tab.id))?.id;
+    if (Number.isInteger(id)) await chrome.storage.local.set({ [storageKey]: id });
+    return id;
+  } catch (_) { return undefined; }
+}
+
+async function focusShopTab(tabId, url, foreground) {
+  const tab = await chrome.tabs.get(tabId);
+  const current = (tab.url || '').split('#')[0];
+  if (current !== url) {
+    await chrome.tabs.update(tabId, { url, ...(foreground ? { active: true } : {}) });
+    return tabId;
+  }
+  if (foreground) {
+    try { await chrome.tabs.update(tabId, { active: true }); } catch (_) { /* keep background */ }
+  }
+  // Fresh snapshot for the same section; failure must not open another tab.
+  try { await chrome.tabs.reload(tabId); } catch (_) { /* same tab still usable */ }
+  return tabId;
+}
+
 async function shopTab(storageKey, url, foreground) {
-  const stored = await chrome.storage.session.get(storageKey);
-  const saved = stored[storageKey];
+  let saved = await loadShopTabId(storageKey);
+  if (!Number.isInteger(saved)) saved = await reclaimShopTab(storageKey);
   if (Number.isInteger(saved)) {
     try {
-      const tab = await chrome.tabs.get(saved);
-      const current = (tab.url || '').split('#')[0];
-      await chrome.tabs.update(saved, { url, ...(foreground ? { active: true } : {}) });
-      if (current === url) await chrome.tabs.reload(saved);
+      await focusShopTab(saved, url, foreground);
+      await chrome.storage.local.set({ [storageKey]: saved });
       return saved;
-    } catch (_) { /* вкладку закрыли */ }
+    } catch (_) {
+      // Tab was closed (or id invalidated after a browser restart).
+      try { await chrome.storage.local.remove(storageKey); } catch (_) {}
+    }
   }
   const tab = await chrome.tabs.create({ url, active: !!foreground });
-  await chrome.storage.session.set({ [storageKey]: tab.id });
+  await chrome.storage.local.set({ [storageKey]: tab.id });
   return tab.id;
 }
+
+chrome.tabs.onRemoved.addListener(tabId => {
+  chrome.storage.local.get(['wbTab', 'ozonTab']).then(stored => {
+    const keys = [];
+    if (stored.wbTab === tabId) keys.push('wbTab');
+    if (stored.ozonTab === tabId) keys.push('ozonTab');
+    if (keys.length) chrome.storage.local.remove(keys);
+  }).catch(() => {});
+});
 
 const readShop = (shop, ...args) => shop === 'wb' ? readWb(...args) : shop === 'ozon' ? readOzon(...args) : Promise.resolve({ ok: false, code: 'browser' });
 
@@ -337,6 +393,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id || sender.tab) return;
   if (message?.type === 'poll') {
     tick().then(() => sendResponse({ ok: true }));
+    return true;
+  }
+  if (message?.type === 'open-shop') {
+    const shop = message.shop === 'ozon' ? 'ozon' : 'wb';
+    const key = shop === 'ozon' ? 'ozonTab' : 'wbTab';
+    const url = shop === 'ozon' ? 'https://www.ozon.ru/my/orderlist' : URLS.delivery;
+    shopTab(key, url, true).then(id => sendResponse({ ok: true, tabId: id }))
+      .catch(() => sendResponse({ ok: false }));
     return true;
   }
   if (message?.type === 'diagnose') {

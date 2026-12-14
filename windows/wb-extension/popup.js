@@ -52,7 +52,7 @@ byId('disconnect').addEventListener('click', async () => {
   await chrome.storage.local.remove(['token', 'pending']);
   await refresh();
 });
-byId('open').addEventListener('click', () => chrome.tabs.create({ url: shop() === 'ozon' ? 'https://www.ozon.ru/my/orderlist' : 'https://www.wildberries.ru/lk/myorders/delivery' }));
+byId('open').addEventListener('click', () => chrome.runtime.sendMessage({ type: 'open-shop', shop: shop() }));
 byId('poll').addEventListener('click', () => chrome.runtime.sendMessage({ type: 'poll' }, refresh));
 byId('diagnose').addEventListener('click', async () => {
   byId('diagnose').disabled = true;

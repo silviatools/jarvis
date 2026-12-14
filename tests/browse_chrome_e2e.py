@@ -1,4 +1,4 @@
-"""Сквозная проверка в настоящем Chrome: расширение 0.6.0 + сервер Джарвиса в одном процессе, ответы модели подменены.
+"""Сквозная проверка в настоящем Chrome: расширение 0.6.1 + сервер Джарвиса в одном процессе, ответы модели подменены.
 Запуск: python tests/browse_chrome_e2e.py   (нужны Chrome и DISPLAY, например xvfb-run; Playwright — только как драйвер Chrome).
 Проверяет: у задания своя вкладка в фоне, вкладка пользователя не перезагружается и остаётся активной, два задания параллельно,
 список вкладок (звук, чужие скрыты без разрешения), скриншот своей фоновой и чужой вкладки, закрытие только своей вкладки."""
@@ -121,14 +121,14 @@ with sync_playwright() as p:
         sw.evaluate("([server, token]) => chrome.storage.local.set({server, token, enabled: true})", [JARVIS, token])
         sw.evaluate("() => { browseTick(); }")
         version = sw.evaluate("() => chrome.runtime.getManifest().version")
-        assert version == '0.6.0', version
+        assert version == '0.6.1', version
 
         lecture = ctx.pages[0] if ctx.pages else ctx.new_page()
         lecture.goto(SITE + '/lecture')
         lecture.bring_to_front()
         wait(lambda: b._connected_locked() and b._tabs_capable_locked(), 'extension connected with tabs capability')
-        assert b._live['version'] == '0.6.0'
-        ok('расширение 0.6.0 подключилось и объявило вкладки')
+        assert b._live['version'] == '0.6.1'
+        ok('расширение 0.6.1 подключилось и объявило вкладки')
 
         start_marker = lecture.evaluate('window.__start')
         title_before = lecture.title()
