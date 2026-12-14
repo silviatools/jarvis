@@ -24,6 +24,7 @@
 <!-- Расчёт расходов мероприятия — общий файл с гостевой страницей события,
      чтобы суммы считались одним и тем же кодом на обеих сторонах. -->
 <script src="/planner-split.js"></script>
+<script src="/camping-packing.js"></script>
 <style>
   :root {
     --bg: #fafafa;
@@ -36507,9 +36508,12 @@ function CampingTripDetail({ trip, data, onBack, onEdit, onDelete, onUpdate }) {
 }
 
 // Редактор раскладки: вещи слева (по категориям), сумки справа.
-// Desktop — drag&drop; touch — tap вещь → tap сумку / «Без сумки».
+// Desktop — drag&drop (в т.ч. группы); click / Shift / Ctrl / чекбоксы —
+// мультивыбор, клик по сумке кладёт все выбранные. Touch — чекбоксы +
+// лист «куда положить», либо tap одна вещь → сумка.
 // Грязное состояние блокирует закрытие крестиком без подтверждения.
 function CampingPackingEditor({ catalogItems, categories, initial, onSave, onClose }) {
+  const Pack = window.CampingPacking || {};
   const [bags, setBags] = useState(() => (initial.bags || []).map(b => b.itemId));
   const [assign, setAssign] = useState(() => {
     const m = {};
@@ -36517,10 +36521,15 @@ function CampingPackingEditor({ catalogItems, categories, initial, onSave, onClo
     return m; // itemId -> bagId | null (в поездке) | undefined (не взята)
   });
   const [dirty, setDirty] = useState(false);
-  const [selected, setSelected] = useState(null); // itemId for tap-assign
-  const [dragItem, setDragItem] = useState(null);
+  const [selected, setSelected] = useState([]); // itemId[] — мультивыбор
+  const [selAnchor, setSelAnchor] = useState(null);
+  // Мобильный лист «куда положить»: только после tap по строке, не после галочки
+  // (галочки — набрать несколько и ткнуть сумку ниже / кнопку в плашке).
+  const [mobilePick, setMobilePick] = useState(false);
+  const [dragItem, setDragItem] = useState(null); // { kind, id, ids? }
   const [dragOver, setDragOver] = useState(null); // bagId | '__loose__' | '__bags__'
   const dirtyRef = useRef(false);
+  const dragMovedRef = useRef(false);
 
   const catById = useMemo(
     () => Object.fromEntries((categories || []).map(c => [c.id, c])),
@@ -36533,6 +36542,7 @@ function CampingPackingEditor({ catalogItems, categories, initial, onSave, onClo
     [catalogItems]);
 
   const markDirty = () => { dirtyRef.current = true; setDirty(true); };
+  const clearSelection = () => { setSelected([]); setSelAnchor(null); setMobilePick(false); };
 
   useEffect(() => {
     const onBeforeUnload = (e) => {
@@ -36577,20 +36587,29 @@ function CampingPackingEditor({ catalogItems, categories, initial, onSave, onClo
     });
   };
 
-  const setItemAssign = (itemId, bagIdOrNull) => {
+  const applyAssignMany = (itemIds, bagIdOrNull) => {
+    if (!itemIds || !itemIds.length) return;
+    const fn = Pack.assignMany || ((a, b, ids, bag) => {
+      const nextA = { ...a };
+      const nextB = b.slice();
+      if (bag && !nextB.includes(bag)) nextB.push(bag);
+      ids.forEach(id => { nextA[id] = bag; });
+      return { assign: nextA, bags: nextB };
+    });
     markDirty();
-    setAssign(a => ({ ...a, [itemId]: bagIdOrNull }));
-    setSelected(null);
+    const next = fn(assign, bags, itemIds, bagIdOrNull);
+    setAssign(next.assign);
+    setBags(next.bags);
+    clearSelection();
   };
 
-  // Мобильный лист выбора сумки: сумка ставится в поездку по необходимости
-  // и вещь тут же назначается в неё — без прокрутки к колонке сумок.
+  const setItemAssign = (itemId, bagIdOrNull) => {
+    applyAssignMany([itemId], bagIdOrNull);
+  };
+
+  // Мобильный лист / клик по сумке: все выбранные → сумка.
   const assignSelectedToBag = (bagId) => {
-    if (!bags.includes(bagId)) {
-      markDirty();
-      setBags(b => [...b, bagId]);
-    }
-    setItemAssign(selected, bagId);
+    applyAssignMany(selected, bagId);
   };
 
   const unselectItem = (itemId) => {
@@ -36600,13 +36619,62 @@ function CampingPackingEditor({ catalogItems, categories, initial, onSave, onClo
       delete next[itemId];
       return next;
     });
-    setSelected(null);
+    setSelected(prev => prev.filter(id => id !== itemId));
   };
 
-  const onItemTap = (itemId) => {
-    // Если уже выбрана — снять; иначе выбрать для назначения
-    if (selected === itemId) { setSelected(null); return; }
-    setSelected(itemId);
+  const goodsByCat = useMemo(() => {
+    const map = {};
+    goodsCatalog.forEach(it => {
+      const k = it.categoryId || '_none';
+      if (!map[k]) map[k] = [];
+      map[k].push(it);
+    });
+    const order = [...(categories || [])]
+      .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'ru'))
+      .map(c => c.id)
+      .filter(id => map[id]);
+    if (map._none) order.push('_none');
+    Object.keys(map).forEach(id => { if (id !== '_none' && !order.includes(id)) order.push(id); });
+    return { map, order };
+  }, [goodsCatalog, categories]);
+
+  const orderedGoodsIds = useMemo(
+    () => goodsByCat.order.flatMap(cid => (goodsByCat.map[cid] || []).map(it => it.id)),
+    [goodsByCat]);
+
+  const onItemTap = (itemId, e) => {
+    // После drag браузер шлёт click — не трогаем выделение.
+    if (dragMovedRef.current) { dragMovedRef.current = false; return; }
+    const fn = Pack.nextSelection || ((sel, id) => {
+      if (sel.length === 1 && sel[0] === id) return { selected: [], anchorId: id };
+      return { selected: [id], anchorId: id };
+    });
+    const next = fn(selected, itemId, {
+      metaKey: e?.metaKey,
+      ctrlKey: e?.ctrlKey,
+      shiftKey: e?.shiftKey,
+      orderedIds: orderedGoodsIds,
+      anchorId: selAnchor,
+    });
+    setSelected(next.selected);
+    setSelAnchor(next.anchorId);
+    // Лист на телефоне — после обычного tap (одна вещь); Shift/Ctrl — только выделение.
+    const multiKey = !!(e?.metaKey || e?.ctrlKey || e?.shiftKey);
+    setMobilePick(!multiKey && next.selected.length > 0);
+  };
+
+  const onItemCheck = (itemId, e) => {
+    e.stopPropagation();
+    const fn = Pack.toggleInSelection || ((sel, id) => {
+      const i = sel.indexOf(id);
+      const next = sel.slice();
+      if (i >= 0) next.splice(i, 1); else next.push(id);
+      return { selected: next, anchorId: id };
+    });
+    const next = fn(selected, itemId);
+    setSelected(next.selected);
+    setSelAnchor(next.anchorId);
+    setMobilePick(false);
   };
 
   const dropOn = (target) => {
@@ -36619,15 +36687,9 @@ function CampingPackingEditor({ catalogItems, categories, initial, onSave, onClo
         }
       }
     } else if (dragItem.kind === 'item') {
-      if (target === '__loose__') setItemAssign(dragItem.id, null);
-      else if (target && target !== '__bags__') {
-        // target = bagId — сумка должна быть в поездке
-        if (!bags.includes(target)) {
-          markDirty();
-          setBags(b => [...b, target]);
-        }
-        setItemAssign(dragItem.id, target);
-      }
+      const ids = dragItem.ids && dragItem.ids.length ? dragItem.ids : [dragItem.id];
+      if (target === '__loose__') applyAssignMany(ids, null);
+      else if (target && target !== '__bags__') applyAssignMany(ids, target);
     }
     setDragItem(null);
     setDragOver(null);
@@ -36649,23 +36711,13 @@ function CampingPackingEditor({ catalogItems, categories, initial, onSave, onClo
     });
   };
 
-  const goodsByCat = useMemo(() => {
-    const map = {};
-    goodsCatalog.forEach(it => {
-      const k = it.categoryId || '_none';
-      if (!map[k]) map[k] = [];
-      map[k].push(it);
-    });
-    const order = [...(categories || [])]
-      .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'ru'))
-      .map(c => c.id)
-      .filter(id => map[id]);
-    if (map._none) order.push('_none');
-    Object.keys(map).forEach(id => { if (id !== '_none' && !order.includes(id)) order.push(id); });
-    return { map, order };
-  }, [goodsCatalog, categories]);
-
   const takenCount = Object.keys(assign).length;
+  const selCount = selected.length;
+  const selLabel = selCount === 1
+    ? ((catalogItems.find(i => i.id === selected[0]) || {}).name || '1 вещь')
+    : `${selCount} шт.`;
+  const allSelectedSameBag = selCount > 0 && selected.every(id => assign[id] === assign[selected[0]]);
+  const selBagId = allSelectedSameBag ? assign[selected[0]] : undefined;
 
   return (
     <div className="fade-in space-y-4">
@@ -36676,22 +36728,22 @@ function CampingPackingEditor({ catalogItems, categories, initial, onSave, onClo
         <div className="flex-1 min-w-0">
           <h2 className="font-display text-2xl">Сумки и вещи</h2>
           <div className="text-xs text-[var(--text-subtle)]">
-            <span className="hidden lg:inline">Перетащите вещь в сумку или нажмите вещь → сумку.</span>
-            <span className="lg:hidden">Нажмите вещь и выберите сумку в открывшемся окне.</span>
+            <span className="hidden lg:inline">Перетащите вещи в сумку или выберите → нажмите сумку. Shift/Ctrl или галочки — несколько.</span>
+            <span className="lg:hidden">Галочки — несколько вещей; нажмите сумку или одну вещь для листа.</span>
             {' '}{dirty ? 'Есть несохранённые изменения.' : ''}
           </div>
         </div>
       </div>
 
-      {selected && (
+      {selCount > 0 && (
         <div className="hidden lg:flex bg-[var(--text)] text-white rounded-xl px-3 py-2 text-sm items-center justify-between gap-2">
-          <span className="truncate">Выбрано: {(catalogItems.find(i => i.id === selected) || {}).name}</span>
+          <span className="truncate">Выбрано: {selLabel}</span>
           <div className="flex gap-2 flex-shrink-0">
             <button
-              onClick={() => setItemAssign(selected, null)}
+              onClick={() => applyAssignMany(selected, null)}
               className="px-2 py-1 rounded-lg bg-white/15 text-xs"
             >Без сумки</button>
-            <button onClick={() => setSelected(null)} className="px-2 py-1 rounded-lg bg-white/15 text-xs">Отмена</button>
+            <button onClick={clearSelection} className="px-2 py-1 rounded-lg bg-white/15 text-xs">Отмена</button>
           </div>
         </div>
       )}
@@ -36714,21 +36766,36 @@ function CampingPackingEditor({ catalogItems, categories, initial, onSave, onClo
                       const taken = Object.prototype.hasOwnProperty.call(assign, it.id);
                       const bagId = assign[it.id];
                       const bagName = bagId ? (bagCatalog.find(b => b.id === bagId) || {}).name : null;
+                      const isSel = selected.includes(it.id);
                       return (
                         <div
                           key={it.id}
                           draggable
-                          onDragStart={() => setDragItem({ kind: 'item', id: it.id })}
+                          onDragStart={() => {
+                            dragMovedRef.current = true;
+                            const ids = (Pack.dragPayload || ((sel, id) =>
+                              (sel.includes(id) && sel.length > 1 ? sel.slice() : [id])
+                            ))(selected, it.id);
+                            setDragItem({ kind: 'item', id: it.id, ids });
+                          }}
                           onDragEnd={() => { setDragItem(null); setDragOver(null); }}
-                          onClick={() => onItemTap(it.id)}
+                          onClick={(e) => onItemTap(it.id, e)}
                           className={`flex items-center gap-2 px-3 py-2.5 rounded-xl border cursor-grab active:cursor-grabbing select-none transition-all ${
-                            selected === it.id
+                            isSel
                               ? 'border-[var(--text)] bg-[var(--bg)] ring-2 ring-[var(--text)]/10'
                               : taken
                                 ? 'border-[var(--border-strong)] bg-[var(--bg)]'
                                 : 'border-[var(--border)] hover:border-[var(--border-strong)]'
                           }`}
                         >
+                          <input
+                            type="checkbox"
+                            className="!w-auto accent-[var(--text)] flex-shrink-0"
+                            checked={isSel}
+                            onChange={(e) => onItemCheck(it.id, e)}
+                            onClick={(e) => e.stopPropagation()}
+                            aria-label={`Выбрать ${it.name}`}
+                          />
                           <Icon name="archive" size={14} />
                           <div className="flex-1 min-w-0">
                             <div className="text-sm font-medium truncate">{it.name}</div>
@@ -36783,9 +36850,8 @@ function CampingPackingEditor({ catalogItems, categories, initial, onSave, onClo
                       onDragOver={e => { e.preventDefault(); e.stopPropagation(); setDragOver(bag.id); }}
                       onDrop={e => { e.preventDefault(); e.stopPropagation(); dropOn(bag.id); }}
                       onClick={() => {
-                        if (selected) {
-                          if (!onTrip) toggleBag(bag.id);
-                          setItemAssign(selected, bag.id);
+                        if (selCount > 0) {
+                          applyAssignMany(selected, bag.id);
                         } else {
                           toggleBag(bag.id);
                         }
@@ -36825,9 +36891,9 @@ function CampingPackingEditor({ catalogItems, categories, initial, onSave, onClo
                           })}
                         </div>
                       )}
-                      {selected && (
+                      {selCount > 0 && (
                         <div className="text-[11px] text-[var(--text-subtle)] mt-1.5">
-                          Нажмите, чтобы положить сюда
+                          Нажмите, чтобы положить сюда{selCount > 1 ? ` (${selCount})` : ''}
                         </div>
                       )}
                     </div>
@@ -36844,11 +36910,11 @@ function CampingPackingEditor({ catalogItems, categories, initial, onSave, onClo
             onDragOver={e => { e.preventDefault(); setDragOver('__loose__'); }}
             onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget)) setDragOver(null); }}
             onDrop={e => { e.preventDefault(); dropOn('__loose__'); }}
-            onClick={() => { if (selected) setItemAssign(selected, null); }}
+            onClick={() => { if (selCount > 0) applyAssignMany(selected, null); }}
           >
             <div className="text-xs uppercase tracking-wider text-[var(--text-subtle)] mb-2">Без сумки</div>
             <div className="text-xs text-[var(--text-muted)] mb-2">
-              Палатка и крупное — перетащите сюда или нажмите, когда вещь выбрана.
+              Палатка и крупное — перетащите сюда или нажмите, когда вещи выбраны.
             </div>
             <div className="space-y-1">
               {Object.entries(assign).filter(([, bid]) => bid === null).map(([itemId]) => {
@@ -36867,6 +36933,14 @@ function CampingPackingEditor({ catalogItems, categories, initial, onSave, onClo
         </div>
       </div>
 
+      {selCount > 0 && !mobilePick && (
+        <div className="lg:hidden flex items-center gap-2 bg-[var(--text)] text-white rounded-xl px-3 py-2 text-sm sticky bottom-16 z-20">
+          <span className="truncate flex-1">Выбрано: {selLabel}</span>
+          <button onClick={() => setMobilePick(true)} className="px-2 py-1 rounded-lg bg-white/15 text-xs flex-shrink-0">Куда положить</button>
+          <button onClick={clearSelection} className="px-2 py-1 rounded-lg bg-white/15 text-xs flex-shrink-0">Отмена</button>
+        </div>
+      )}
+
       <div className="flex gap-3 sticky bottom-2 bg-[var(--bg)]/90 backdrop-blur py-2">
         <button onClick={requestClose} className="btn-secondary flex-1">Отмена</button>
         <button onClick={submit} className="btn-primary flex-1">
@@ -36874,28 +36948,25 @@ function CampingPackingEditor({ catalogItems, categories, initial, onSave, onClo
         </button>
       </div>
 
-      {/* Мобильный лист выбора сумки: замена drag&drop на телефоне — тап по
-          вещи сразу открывает список сумок снизу, без прокрутки ко второй
-          колонке. На десктопе не показывается, там работают drag&drop и
-          верхняя плашка «Выбрано». */}
-      {selected && ReactDOM.createPortal(
+      {/* Мобильный лист: после tap по вещи или «Куда положить» при мультивыборе. */}
+      {mobilePick && selCount > 0 && ReactDOM.createPortal(
         <div className="lg:hidden">
-          <div className="fixed inset-0 z-40 bg-black/40 fade-in" onClick={() => setSelected(null)} />
+          <div className="fixed inset-0 z-40 bg-black/40 fade-in" onClick={() => setMobilePick(false)} />
           <div className="fixed inset-x-0 bottom-0 z-50 bg-[var(--surface)] border-t border-[var(--border)] rounded-t-2xl shadow-2xl max-h-[75vh] flex flex-col">
             <div className="flex items-center justify-between gap-2 px-4 py-3.5 border-b border-[var(--border)] flex-shrink-0">
               <div className="min-w-0">
                 <div className="text-[11px] uppercase tracking-wider text-[var(--text-subtle)]">Куда положить</div>
-                <div className="text-[15px] font-medium truncate">{(catalogItems.find(i => i.id === selected) || {}).name}</div>
+                <div className="text-[15px] font-medium truncate">{selLabel}</div>
               </div>
-              <button onClick={() => setSelected(null)} className="p-2 rounded-lg hover:bg-black/5 text-[var(--text-muted)] flex-shrink-0" aria-label="Закрыть">
+              <button onClick={() => setMobilePick(false)} className="p-2 rounded-lg hover:bg-black/5 text-[var(--text-muted)] flex-shrink-0" aria-label="Закрыть">
                 <Icon name="x" size={18} />
               </button>
             </div>
             <div className="p-3 space-y-1.5 overflow-y-auto" style={{ paddingBottom: 'calc(env(safe-area-inset-bottom, 0px) + 12px)' }}>
               <button
-                onClick={() => setItemAssign(selected, null)}
+                onClick={() => applyAssignMany(selected, null)}
                 className={`w-full text-left px-3.5 py-3 rounded-xl border text-[15px] flex items-center gap-2.5 ${
-                  assign[selected] === null ? 'border-[var(--text)] bg-[var(--bg)]' : 'border-[var(--border)]'
+                  selBagId === null ? 'border-[var(--text)] bg-[var(--bg)]' : 'border-[var(--border)]'
                 }`}
               >
                 <Icon name="archive" size={16} /> Без сумки
@@ -36907,15 +36978,15 @@ function CampingPackingEditor({ catalogItems, categories, initial, onSave, onClo
                   key={bag.id}
                   onClick={() => assignSelectedToBag(bag.id)}
                   className={`w-full text-left px-3.5 py-3 rounded-xl border text-[15px] flex items-center gap-2.5 ${
-                    assign[selected] === bag.id ? 'border-[var(--text)] bg-[var(--bg)]' : 'border-[var(--border)]'
+                    selBagId === bag.id ? 'border-[var(--text)] bg-[var(--bg)]' : 'border-[var(--border)]'
                   }`}
                 >
                   <Icon name="backpack" size={16} /> {bag.name}
                 </button>
               ))}
-              {Object.prototype.hasOwnProperty.call(assign, selected) && (
+              {selCount === 1 && Object.prototype.hasOwnProperty.call(assign, selected[0]) && (
                 <button
-                  onClick={() => unselectItem(selected)}
+                  onClick={() => unselectItem(selected[0])}
                   className="w-full text-left px-3.5 py-3 rounded-xl border border-dashed border-[var(--border)] text-[15px] text-red-500 flex items-center gap-2.5"
                 >
                   <Icon name="x" size={16} /> Убрать из поездки
