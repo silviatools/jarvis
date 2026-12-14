@@ -36827,15 +36827,17 @@ function CampingPackingEditor({ catalogItems, categories, initial, onSave, onClo
         </div>
 
         {/* Сумки + зона «без сумки».
-            Desktop sticky: блок сумок не сжимается (все сумки видны);
-            длинный «Без сумки» скроллится в оставшейся высоте и не вытесняет сумки.
-            Mobile: колонка обычная, без max-h/flex — лист «Куда положить» как раньше. */}
+            Desktop sticky: колонка с max-h + overflow-hidden (иначе flex-1/overflow у детей
+            не получает высоту и правая панель не скроллится — регрессия #89).
+            Сумки flex-shrink-0 с потолком max-h, чтобы оставались на экране; длинный список
+            сумок скроллится внутри. «Без сумки» — flex-1 + overflow в остатке.
+            Mobile: без sticky/max-h/flex — лист «Куда положить» как раньше. */}
         <div
-          className="space-y-3 lg:sticky lg:top-20 lg:self-start lg:max-h-[calc(100dvh-7.5rem)] lg:flex lg:flex-col lg:min-h-0"
+          className="flex flex-col gap-3 lg:sticky lg:top-20 lg:self-start lg:h-[calc(100dvh-7.5rem)] lg:max-h-[calc(100dvh-7.5rem)] lg:overflow-hidden lg:min-h-0"
           data-testid="camping-packing-bags-col"
         >
           <div
-            className={`bg-[var(--surface)] border rounded-2xl p-4 min-h-[120px] transition-all lg:flex-shrink-0 ${
+            className={`bg-[var(--surface)] border rounded-2xl p-4 min-h-[120px] transition-all lg:flex-shrink-0 lg:max-h-[55%] lg:overflow-y-auto lg:overscroll-contain ${
               dragOver === '__bags__' ? 'border-[var(--text)] ring-2 ring-[var(--text)]/10' : 'border-[var(--border)]'
             }`}
             data-testid="camping-packing-bags-panel"
