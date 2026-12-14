@@ -63,7 +63,7 @@ test('single-item assign via assignMany matches old setItemAssign', () => {
   assert.deepEqual(next.bags, ['bag1']);
 });
 
-test('desktop bags column: bags stay full, unbagged scrolls in leftover height', () => {
+test('desktop bags column: overflow on sticky col so right pane scrolls', () => {
   const html = fs.readFileSync(path.join(__dirname, '..', 'index (9).html'), 'utf8');
   const classNear = (testid) => {
     const i = html.indexOf(`data-testid="${testid}"`);
@@ -80,13 +80,19 @@ test('desktop bags column: bags stay full, unbagged scrolls in leftover height',
   const bags = classNear('camping-packing-bags-panel');
   const loose = classNear('camping-packing-loose-panel');
   assert.match(col, /lg:sticky/);
-  assert.match(col, /lg:flex/);
+  assert.match(col, /lg:h-\[calc/);
   assert.match(col, /lg:max-h-/);
-  // Bags must not shrink under a long loose list (flex-1/min-h-0 on bags was the #88 bug).
+  // Parent must clip/contain with a definite height: without overflow (+ height),
+  // flex-1 + overflow-y-auto on children never scrolls (regression after #89).
+  assert.match(col, /lg:overflow-hidden/);
+  assert.doesNotMatch(col, /lg:overflow-y-auto/);
+  // Bags stay visible (not flex-1), capped so loose keeps room; long bag list scrolls inside.
   assert.match(bags, /lg:flex-shrink-0/);
+  assert.match(bags, /lg:max-h-/);
+  assert.match(bags, /lg:overflow-y-auto/);
   assert.doesNotMatch(bags, /lg:flex-1/);
   assert.doesNotMatch(bags, /lg:min-h-0/);
-  // Loose list takes remaining height and scrolls; no flex-shrink-0 that grows past the column.
+  // Loose takes remaining height and scrolls.
   assert.match(loose, /lg:flex-1/);
   assert.match(loose, /lg:min-h-0/);
   assert.match(loose, /lg:overflow-y-auto/);
