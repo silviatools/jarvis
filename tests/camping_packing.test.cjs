@@ -1,4 +1,6 @@
 // Run: node --test tests/camping_packing.test.cjs
+const fs = require('fs');
+const path = require('path');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const Pack = require('../camping-packing.js');
@@ -59,4 +61,34 @@ test('single-item assign via assignMany matches old setItemAssign', () => {
   const next = Pack.assignMany({}, ['bag1'], ['only'], 'bag1');
   assert.equal(next.assign.only, 'bag1');
   assert.deepEqual(next.bags, ['bag1']);
+});
+
+test('desktop bags column: bags stay full, unbagged scrolls in leftover height', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'index (9).html'), 'utf8');
+  const classNear = (testid) => {
+    const i = html.indexOf(`data-testid="${testid}"`);
+    assert.ok(i >= 0, testid);
+    // className is on the same opening tag — search a bit before the testid.
+    const window = html.slice(Math.max(0, i - 500), i + 40);
+    const tpl = window.match(/className=\{`([^`]+)`\}/);
+    if (tpl) return tpl[1];
+    const plain = window.match(/className="([^"]+)"/);
+    assert.ok(plain, `className for ${testid}`);
+    return plain[1];
+  };
+  const col = classNear('camping-packing-bags-col');
+  const bags = classNear('camping-packing-bags-panel');
+  const loose = classNear('camping-packing-loose-panel');
+  assert.match(col, /lg:sticky/);
+  assert.match(col, /lg:flex/);
+  assert.match(col, /lg:max-h-/);
+  // Bags must not shrink under a long loose list (flex-1/min-h-0 on bags was the #88 bug).
+  assert.match(bags, /lg:flex-shrink-0/);
+  assert.doesNotMatch(bags, /lg:flex-1/);
+  assert.doesNotMatch(bags, /lg:min-h-0/);
+  // Loose list takes remaining height and scrolls; no flex-shrink-0 that grows past the column.
+  assert.match(loose, /lg:flex-1/);
+  assert.match(loose, /lg:min-h-0/);
+  assert.match(loose, /lg:overflow-y-auto/);
+  assert.doesNotMatch(loose, /lg:flex-shrink-0/);
 });
