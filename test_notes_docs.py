@@ -316,7 +316,11 @@ class NotesStoreTest(unittest.TestCase):
         self.assertTrue(jarvis._static_forbidden(Path("jarvis_notes.json")))
         self.assertTrue(jarvis._static_forbidden(Path("data") / "jarvis_notes" / "file"))
         html = Path("index (9).html").read_text(encoding="utf-8")
-        for needle in ("Документы", "notes-doc-new", "notes-doc-body", "Жирный", "Сим-карт пока нет", "id: 'docs'", "id: 'sims'"):
+        for needle in (
+            "Документы", "notes-doc-new", "notes-doc-body", "Жирный", "Сим-карт пока нет",
+            "id: 'docs'", "id: 'sims'", "ndSanitizePaste", "onPointerDown", "insertHTML",
+            "font-family: inherit !important",
+        ):
             self.assertIn(needle, html)
         old = jarvis.DATA_DIR
         jarvis.DATA_DIR = Path(self.tmp.name)
@@ -504,6 +508,72 @@ class NotesBrowserTest(unittest.TestCase):
                 body = page.get_by_test_id("notes-doc-body").inner_html()
                 self.assertIn("важно", body)
                 self.assertTrue("<b>" in body or "<strong>" in body, body)
+                self.assertTrue("<ul>" in body and "<li>" in body, body)
+
+                # Тулбар по выделенному тексту: заголовок, нумерация, цитата, зачёркивание.
+                page.evaluate("""() => {
+                  const el = document.querySelector('[data-testid=notes-doc-body]');
+                  el.innerHTML = 'фраза';
+                  el.focus();
+                  const r = document.createRange();
+                  r.selectNodeContents(el);
+                  const s = window.getSelection();
+                  s.removeAllRanges(); s.addRange(r);
+                }""")
+                page.get_by_test_id("notes-doc-h").click()
+                self.assertIn("<h2>", page.get_by_test_id("notes-doc-body").inner_html())
+                page.evaluate("""() => {
+                  const el = document.querySelector('[data-testid=notes-doc-body]');
+                  el.innerHTML = 'пункт';
+                  el.focus();
+                  const r = document.createRange(); r.selectNodeContents(el);
+                  const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+                }""")
+                page.get_by_test_id("notes-doc-ol").click()
+                ol_html = page.get_by_test_id("notes-doc-body").inner_html()
+                self.assertTrue("<ol>" in ol_html and "<li>" in ol_html, ol_html)
+                page.evaluate("""() => {
+                  const el = document.querySelector('[data-testid=notes-doc-body]');
+                  el.innerHTML = 'цитата';
+                  el.focus();
+                  const r = document.createRange(); r.selectNodeContents(el);
+                  const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+                }""")
+                page.get_by_test_id("notes-doc-quote").click()
+                self.assertIn("blockquote", page.get_by_test_id("notes-doc-body").inner_html().lower())
+
+                # Вставка HTML с Times/цветом/кеглем — только текст редактора, без чужих стилей.
+                page.evaluate("""() => {
+                  const el = document.querySelector('[data-testid=notes-doc-body]');
+                  el.innerHTML = '';
+                  el.focus();
+                }""")
+                pasted = page.evaluate("""() => {
+                  const el = document.querySelector('[data-testid=notes-doc-body]');
+                  el.focus();
+                  const html = '<p style="font-family: \\'Times New Roman\\'; font-size: 28pt; color: #c00">'
+                    + 'Хотелки <span style="color:blue;font-size:40px">Бобрюсика</span></p>'
+                    + '<font face="Comic Sans MS" color="green" size="6">ещё</font>';
+                  const dt = new DataTransfer();
+                  dt.setData('text/html', html);
+                  dt.setData('text/plain', 'Хотелки Бобрюсика ещё');
+                  const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+                  el.dispatchEvent(ev);
+                  return el.innerHTML;
+                }""")
+                self.assertIn("Хотелки", pasted)
+                self.assertIn("Бобрюсика", pasted)
+                self.assertNotIn("Times", pasted)
+                self.assertNotIn("Comic Sans", pasted)
+                self.assertNotIn("font-size", pasted.lower())
+                self.assertNotIn("color:", pasted.lower())
+                self.assertNotIn("<font", pasted.lower())
+                # Восстановим содержимое для сохранения и вложений.
+                page.evaluate("""() => {
+                  document.querySelector('[data-testid=notes-doc-body]').innerHTML =
+                    'Море в июне. <b>важно</b><div><ul><li><b>билеты</b></li></ul></div>';
+                }""")
+                page.get_by_test_id("notes-doc-body").dispatch_event("input")
                 shot = Path(tmp.name) / "sea.png"
                 shot.write_bytes(PNG)
                 page.get_by_test_id("notes-doc-file").set_input_files(str(shot))
@@ -524,6 +594,17 @@ class NotesBrowserTest(unittest.TestCase):
 
                 page.set_viewport_size({"width": 390, "height": 844})
                 page.screenshot(path=str(out / "mobile-editor.png"), full_page=True)
+                # На телефоне тулбар всё ещё применяет жирный к выделению.
+                page.evaluate("""() => {
+                  const el = document.querySelector('[data-testid=notes-doc-body]');
+                  el.innerHTML = 'моб';
+                  el.focus();
+                  const r = document.createRange(); r.selectNodeContents(el);
+                  const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+                }""")
+                page.get_by_test_id("notes-doc-bold").click()
+                mob = page.get_by_test_id("notes-doc-body").inner_html()
+                self.assertTrue("<b>" in mob or "<strong>" in mob, mob)
                 page.get_by_test_id("notes-doc-back").click()
                 page.get_by_test_id("notes-doc-card").wait_for()
                 page.screenshot(path=str(out / "mobile-list.png"), full_page=True)
