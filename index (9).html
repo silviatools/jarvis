@@ -1716,14 +1716,24 @@
   .nd-tool input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; font-size: 16px; }
   .nd-body {
     min-height: 220px; padding: 8px 2px 12px; font-size: 16px; line-height: 1.55; outline: none;
-    overflow-wrap: anywhere;
+    overflow-wrap: anywhere; color: var(--text);
+    font-family: inherit;
   }
-  .nd-body h1 { font-family: 'Fraunces', serif; font-size: 28px; line-height: 1.2; margin: 12px 0 6px; }
-  .nd-body h2 { font-family: 'Fraunces', serif; font-size: 22px; line-height: 1.25; margin: 12px 0 6px; }
+  /* Вставка из Word/браузера не должна тащить чужой шрифт, цвет и кегль. */
+  .nd-body :where(p, div, span, li, td, th, font, label) {
+    font-family: inherit !important;
+    font-size: inherit !important;
+    color: inherit !important;
+    background: transparent !important;
+    letter-spacing: normal !important;
+    line-height: inherit !important;
+  }
+  .nd-body h1 { font-family: 'Fraunces', serif !important; font-size: 28px !important; line-height: 1.2 !important; margin: 12px 0 6px; color: var(--text) !important; }
+  .nd-body h2, .nd-body h3 { font-family: 'Fraunces', serif !important; font-size: 22px !important; line-height: 1.25 !important; margin: 12px 0 6px; color: var(--text) !important; }
   .nd-body p, .nd-body div { margin: 0 0 8px; }
   .nd-body ul, .nd-body ol { margin: 0 0 8px; padding-left: 1.3em; }
-  .nd-body blockquote { margin: 8px 0; padding: 4px 0 4px 12px; border-left: 3px solid var(--border-strong); color: var(--text-muted); }
-  .nd-body a { color: #1d4ed8; text-decoration: underline; }
+  .nd-body blockquote { margin: 8px 0; padding: 4px 0 4px 12px; border-left: 3px solid var(--border-strong); color: var(--text-muted) !important; }
+  .nd-body a { color: #1d4ed8 !important; text-decoration: underline; }
   .nd-files { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; margin-top: 8px; }
   .nd-media, .nd-file { border: 1px solid var(--border); border-radius: 14px; overflow: hidden; background: var(--bg); min-width: 0; }
   .nd-media > button { display: block; width: 100%; padding: 0; border: 0; background: transparent; }
@@ -45068,6 +45078,51 @@ const ndFileLine = (files) => {
   return bits.join(' · ');
 };
 
+const ND_KEEP = new Set(['B','STRONG','I','EM','U','S','STRIKE','DEL','P','DIV','BR','H1','H2','H3','UL','OL','LI','BLOCKQUOTE','A','PRE','CODE','HR']);
+
+/** Снять чужие стили/шрифты из HTML буфера, оставить только разметку редактора. */
+function ndSanitizePaste(html) {
+  const src = String(html || '');
+  if (!src.trim()) return '';
+  const frame = document.createElement('template');
+  frame.innerHTML = src;
+  const walk = (node, out) => {
+    if (node.nodeType === 3) {
+      out.appendChild(document.createTextNode(node.nodeValue || ''));
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const tag = node.tagName;
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'META' || tag === 'LINK' || tag === 'XML' || tag === 'HEAD') return;
+    if (tag === 'BR') { out.appendChild(document.createElement('br')); return; }
+    let host = out;
+    if (ND_KEEP.has(tag)) {
+      const el = document.createElement(tag === 'STRONG' ? 'b' : tag === 'EM' ? 'i' : tag === 'DEL' || tag === 'STRIKE' ? 's' : tag.toLowerCase());
+      if (tag === 'A') {
+        const href = String(node.getAttribute('href') || '').trim();
+        const low = href.toLowerCase();
+        if (low.startsWith('http://') || low.startsWith('https://') || low.startsWith('mailto:')) {
+          el.setAttribute('href', href.slice(0, 2000));
+          el.setAttribute('rel', 'noopener noreferrer');
+        }
+      }
+      out.appendChild(el);
+      host = el;
+    }
+    Array.from(node.childNodes).forEach(ch => walk(ch, host));
+  };
+  const box = document.createElement('div');
+  Array.from(frame.content.childNodes).forEach(ch => walk(ch, box));
+  // Пустые обёртки без текста не нужны; переносы строк из блочных — через br между соседями уже в DOM.
+  return box.innerHTML;
+}
+
+function ndPlainToHtml(text) {
+  const esc = String(text || '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return esc.replace(/\r\n|\r|\n/g, '<br>');
+}
+
 function NoteDocsView({ onCount }) {
   const [docs, setDocs] = useState(null);
   const [query, setQuery] = useState('');
@@ -45082,6 +45137,7 @@ function NoteDocsView({ onCount }) {
   const shownId = useRef('');
   const timer = useRef(null);
   const saveGen = useRef(0);
+  const savedRange = useRef(null);
 
   const loadList = async () => {
     try {
@@ -45105,8 +45161,55 @@ function NoteDocsView({ onCount }) {
     titleValue.current = doc.title || '';
     setTitle(doc.title || '');
     setStatus('');
+    savedRange.current = null;
     bodyRef.current.innerHTML = doc.html || '';
   }, [doc]);
+
+  const rememberSelection = () => {
+    const el = bodyRef.current;
+    if (!el) return;
+    const sel = window.getSelection && window.getSelection();
+    if (!sel || sel.rangeCount === 0) return;
+    const range = sel.getRangeAt(0);
+    if (!el.contains(range.commonAncestorContainer)) return;
+    try { savedRange.current = range.cloneRange(); } catch (_) {}
+  };
+  const restoreSelection = () => {
+    const el = bodyRef.current;
+    if (!el) return false;
+    const sel = window.getSelection && window.getSelection();
+    if (!sel) return false;
+    // Живое выделение в редакторе важнее кэша — иначе pointerdown откатит свежий select.
+    if (sel.rangeCount > 0) {
+      const cur = sel.getRangeAt(0);
+      if (el.contains(cur.commonAncestorContainer)) {
+        try { savedRange.current = cur.cloneRange(); } catch (_) {}
+        el.focus();
+        return true;
+      }
+    }
+    el.focus();
+    const range = savedRange.current;
+    if (range) {
+      try {
+        sel.removeAllRanges();
+        sel.addRange(range);
+        return true;
+      } catch (_) {}
+    }
+    // Нет диапазона — каретка в конец, чтобы команды не уходили «в никуда».
+    try {
+      const end = document.createRange();
+      end.selectNodeContents(el);
+      end.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(end);
+      savedRange.current = end.cloneRange();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  };
 
   const saveNow = async () => {
     if (!doc) return;
@@ -45124,6 +45227,7 @@ function NoteDocsView({ onCount }) {
       if (gen !== saveGen.current) return;
       setDoc(prev => (prev && prev.id === id ? { ...prev, title: j.doc.title, updatedAt: j.doc.updatedAt } : prev));
       setStatus('saved');
+      setErr('');
     } catch (e) {
       if (gen === saveGen.current) { setStatus('error'); setErr(e.message); }
     }
@@ -45137,10 +45241,26 @@ function NoteDocsView({ onCount }) {
     setTitle(value);
     schedule();
   };
-  const cmd = (command, value) => {
-    if (bodyRef.current) bodyRef.current.focus();
-    try { document.execCommand(command, false, value); } catch (_) {}
+  const runCmd = (command, value) => {
+    restoreSelection();
+    let ok = false;
+    try {
+      // formatBlock надёжнее с угловыми скобками; без них часть движков молча отказывается.
+      let arg = value;
+      if (command === 'formatBlock' && arg && arg[0] !== '<') arg = '<' + arg + '>';
+      ok = document.execCommand(command, false, arg);
+      if (!ok && command === 'formatBlock' && value) {
+        ok = document.execCommand(command, false, String(value).replace(/[<>]/g, ''));
+      }
+    } catch (_) {}
+    rememberSelection();
     schedule();
+    return ok;
+  };
+  const toolDown = (command, value) => (e) => {
+    // pointerdown + preventDefault сохраняет выделение до потери фокуса (мышь и тач).
+    e.preventDefault();
+    runCmd(command, value);
   };
   const openDoc = async (id) => {
     setErr('');
@@ -45175,7 +45295,7 @@ function NoteDocsView({ onCount }) {
     loadList();
   };
   const upload = async (fileList) => {
-    const files = [...(fileList || [])];
+    const files = [...(fileList || [])].filter(Boolean);
     if (!doc || !files.length) return;
     setStatus('saving');
     setErr('');
@@ -45212,10 +45332,61 @@ function NoteDocsView({ onCount }) {
     setDoc(null);
     loadList();
   };
-  const addLink = () => {
+  const addLink = (e) => {
+    if (e) e.preventDefault();
+    restoreSelection();
     const url = window.prompt('Адрес ссылки', 'https://');
-    if (!url || !url.trim() || url.trim() === 'https://') return;
-    cmd('createLink', url.trim());
+    if (!url || !url.trim() || url.trim() === 'https://') { restoreSelection(); return; }
+    let href = url.trim();
+    if (!/^https?:\/\//i.test(href) && !/^mailto:/i.test(href)) href = 'https://' + href;
+    runCmd('createLink', href);
+  };
+  const onPaste = (e) => {
+    const clip = e.clipboardData;
+    if (!clip) return;
+    const items = Array.from(clip.items || []);
+    const files = items.map(it => (it.kind === 'file' ? it.getAsFile() : null)).filter(Boolean);
+    const html = clip.getData('text/html');
+    const text = clip.getData('text/plain');
+    const hasText = !!(html && html.trim()) || !!(text && text.trim());
+    // Только файлы (скриншот) — вложения. Текст/HTML всегда вставляем своим шрифтом, даже если рядом картинка.
+    if (files.length && !hasText) {
+      e.preventDefault();
+      upload(files);
+      return;
+    }
+    if (!hasText) return;
+    e.preventDefault();
+    restoreSelection();
+    let insert = '';
+    if (html && html.trim()) insert = ndSanitizePaste(html);
+    if (!insert) insert = ndPlainToHtml(text || '');
+    if (!insert) return;
+    try {
+      if (!document.execCommand('insertHTML', false, insert)) {
+        // Fallback: вокруг каретки.
+        const sel = window.getSelection && window.getSelection();
+        if (sel && sel.rangeCount) {
+          const range = sel.getRangeAt(0);
+          range.deleteContents();
+          const tmp = document.createElement('div');
+          tmp.innerHTML = insert;
+          const frag = document.createDocumentFragment();
+          let last = null;
+          while (tmp.firstChild) { last = frag.appendChild(tmp.firstChild); }
+          range.insertNode(frag);
+          if (last) {
+            range.setStartAfter(last);
+            range.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+        }
+      }
+    } catch (_) {}
+    rememberSelection();
+    schedule();
+    if (files.length) upload(files);
   };
   const q = query.trim().toLowerCase();
   const shown = (docs || []).filter(d => !q || ((d.title || '') + ' ' + (d.excerpt || '') + ' ' + (d.files || []).map(f => f.name).join(' ')).toLowerCase().includes(q));
@@ -45235,15 +45406,15 @@ function NoteDocsView({ onCount }) {
           <input className="nd-title" data-testid="notes-doc-title" value={title} placeholder="Название"
             onChange={e => changeTitle(e.target.value)} />
           <div className="nd-tools scrollbar-hide" role="toolbar" aria-label="Оформление">
-            <button type="button" className="nd-tool" data-testid="notes-doc-bold" onMouseDown={e => e.preventDefault()} onClick={() => cmd('bold')}>Жирный</button>
-            <button type="button" className="nd-tool" onMouseDown={e => e.preventDefault()} onClick={() => cmd('italic')}>Курсив</button>
-            <button type="button" className="nd-tool" onMouseDown={e => e.preventDefault()} onClick={() => cmd('underline')}>Подч.</button>
-            <button type="button" className="nd-tool" onMouseDown={e => e.preventDefault()} onClick={() => cmd('strikeThrough')}>Зач.</button>
-            <button type="button" className="nd-tool" data-testid="notes-doc-h" onMouseDown={e => e.preventDefault()} onClick={() => cmd('formatBlock', 'h2')}>Заголовок</button>
-            <button type="button" className="nd-tool" data-testid="notes-doc-list" onMouseDown={e => e.preventDefault()} onClick={() => cmd('insertUnorderedList')}>Список</button>
-            <button type="button" className="nd-tool" onMouseDown={e => e.preventDefault()} onClick={() => cmd('insertOrderedList')}>1. 2. 3.</button>
-            <button type="button" className="nd-tool" onMouseDown={e => e.preventDefault()} onClick={() => cmd('formatBlock', 'blockquote')}>Цитата</button>
-            <button type="button" className="nd-tool" onMouseDown={e => e.preventDefault()} onClick={addLink}>Ссылка</button>
+            <button type="button" className="nd-tool" data-testid="notes-doc-bold" onPointerDown={toolDown('bold')}>Жирный</button>
+            <button type="button" className="nd-tool" data-testid="notes-doc-italic" onPointerDown={toolDown('italic')}>Курсив</button>
+            <button type="button" className="nd-tool" data-testid="notes-doc-underline" onPointerDown={toolDown('underline')}>Подч.</button>
+            <button type="button" className="nd-tool" data-testid="notes-doc-strike" onPointerDown={toolDown('strikeThrough')}>Зач.</button>
+            <button type="button" className="nd-tool" data-testid="notes-doc-h" onPointerDown={toolDown('formatBlock', 'h2')}>Заголовок</button>
+            <button type="button" className="nd-tool" data-testid="notes-doc-list" onPointerDown={toolDown('insertUnorderedList')}>Список</button>
+            <button type="button" className="nd-tool" data-testid="notes-doc-ol" onPointerDown={toolDown('insertOrderedList')}>1. 2. 3.</button>
+            <button type="button" className="nd-tool" data-testid="notes-doc-quote" onPointerDown={toolDown('formatBlock', 'blockquote')}>Цитата</button>
+            <button type="button" className="nd-tool" data-testid="notes-doc-link" onPointerDown={e => { e.preventDefault(); rememberSelection(); }} onClick={addLink}>Ссылка</button>
             <label className="nd-tool">Файл
               <input type="file" multiple data-testid="notes-doc-file" onChange={e => { const list = [...e.target.files]; e.target.value = ''; upload(list); }} />
             </label>
@@ -45251,12 +45422,10 @@ function NoteDocsView({ onCount }) {
           <div
             className="nd-body" data-testid="notes-doc-body" contentEditable role="textbox" aria-multiline="true"
             ref={bodyRef} suppressContentEditableWarning
-            onInput={schedule}
-            onPaste={e => {
-              const items = e.clipboardData ? Array.from(e.clipboardData.items || []) : [];
-              const pasted = items.map(it => it.kind === 'file' ? it.getAsFile() : null).filter(Boolean);
-              if (pasted.length) { e.preventDefault(); upload(pasted); }
-            }}
+            onInput={() => { rememberSelection(); schedule(); }}
+            onKeyUp={rememberSelection}
+            onMouseUp={rememberSelection}
+            onPaste={onPaste}
             onDragOver={e => e.preventDefault()}
             onDrop={e => { const list = [...(e.dataTransfer && e.dataTransfer.files || [])]; if (list.length) { e.preventDefault(); upload(list); } }}
           />
@@ -45293,7 +45462,7 @@ function NoteDocsView({ onCount }) {
             </div>
           )}
         </div>
-        {preview && <div className="nd-light" onClick={() => setPreview('')}><img src={preview} alt="" /></div>}
+        {preview && <div className="nd-light" onClick={() => setPreview('')} role="button" aria-label="Закрыть"><img src={preview} alt="" /></div>}
         {ask && (
           <ConfirmDialog
             title={ask.kind === 'doc' ? 'Удалить документ?' : 'Убрать файл?'}
