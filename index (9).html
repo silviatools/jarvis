@@ -25,6 +25,7 @@
      чтобы суммы считались одним и тем же кодом на обеих сторонах. -->
 <script src="/planner-split.js"></script>
 <script src="/camping-packing.js"></script>
+<script src="/gym_skip.js"></script>
 <style>
   :root {
     --bg: #fafafa;
@@ -17266,7 +17267,7 @@ const VOICE_DATA_DOMAINS = {
           exercises: (d.gymExercises || []).filter(e => e.dayId === running.dayId),
           hint: 'Правки текущей тренировки — update_record("gymSessions", <id>, { sets: [...] }). '
             + 'Подход: { id, exerciseId, exerciseName, kind: "working"|"warmup", setIndex, weight, reps, at }. '
-            + 'Пропущенные подходы перечислены в session.skipped как "<exerciseId>:<индекс>".',
+            + 'Пропущенные подходы (и целиком пропущенные упражнения) — в session.skipped как "<exerciseId>:<индекс>".',
         } : null,
       };
     },
@@ -38154,6 +38155,7 @@ const newGymSession = (programId, day) => ({
   restUntil: 0,   // абсолютное время окончания отдыха (мс)
   restTotal: 0,   // длительность текущего отдыха, сек — для «десять секунд»
   sets: [],
+  skipped: [],    // "<exerciseId>:<индекс>" — пропущенные подходы (и целое упражнение)
   createdAt: Date.now(),
   updatedAt: Date.now(),
 });
@@ -38855,6 +38857,9 @@ const gymParseVoicePhrase = (raw) => {
   // «пропустить отдых», иначе общее /пропуст/ перехватило бы фразу.
   // \w кириллицу не покрывает, поэтому окончания слов — явным классом букв.
   if (/пропуст[а-яё]*\s+(этот\s+|текущий\s+)?подход|подход[а-яё]*\s+пропуст/.test(t)) return { cmd: 'skipSet' };
+  // «Пропустить упражнение» — все оставшиеся подходы текущего упражнения.
+  // До общего /пропуст/ → skipRest, иначе «пропустить упражнение» ушло бы в отдых.
+  if (/пропуст[а-яё]*\s+(это\s+|этот\s+|текущ[а-яё]*\s+)?упражнен|упражнен[а-яё]*\s+пропуст/.test(t)) return { cmd: 'skipExercise' };
   // explicit — сказано именно «пропустить». Во время отдыха принимаем только
   // такую формулировку: слово «дальше» приложение произносит само («Дальше:
   // рабочий 2…»), и микрофон, слушающий отдых, принял бы это за команду.
@@ -41947,16 +41952,18 @@ function GymSessionView({ session, day, exercises, sessions, settings, playlists
     const next = [...skipped, skipKey(t.ex.id, t.index)];
     onSave({ ...session, skipped: next });
     // nextTarget работает по текущему снимку, поэтому следующий ищем сами.
-    let after = null;
-    for (const ex of exercises) {
-      const rows = planRowsOf(ex);
-      for (let i = 0; i < rows.length; i++) {
-        if (loggedAt(ex.id, i) || next.includes(skipKey(ex.id, i))) continue;
-        after = { ex, row: rows[i], index: i };
-        break;
-      }
-      if (after) break;
-    }
+    const after = (typeof GymSkip !== 'undefined' && GymSkip.findNextOpen)
+      ? GymSkip.findNextOpen(exercises, planRowsOf, (exId, i) => !!loggedAt(exId, i), next)
+      : (() => {
+          for (const ex of exercises) {
+            const rows = planRowsOf(ex);
+            for (let i = 0; i < rows.length; i++) {
+              if (loggedAt(ex.id, i) || next.includes(skipKey(ex.id, i))) continue;
+              return { ex, row: rows[i], index: i };
+            }
+          }
+          return null;
+        })();
     if (!after) {
       const finishedAt = Date.now();
       onSave({
@@ -41972,6 +41979,68 @@ function GymSessionView({ session, day, exercises, sessions, settings, playlists
     if (after.ex.id !== openId) setOpenId(after.ex.id);
     announcedEx.current = after.ex.id;
     say(`Подход пропущен. Дальше: ${gymSaySet(
+      after.row,
+      gymPctBase(after.ex, sessions, session.startedAt || Date.now()),
+      after.ex.name,
+      gymLastWorkingWeight(sessions, after.ex.name, session.startedAt || Date.now()),
+    )}`);
+  };
+
+  // «Пропустить упражнение»: все ещё незакрытые подходы текущего упражнения
+  // помечаем skipped и сразу переходим к следующему. Отдых сбрасываем —
+  // снаряд меняется, ждать таймер прежнего подхода незачем. Persist через
+  // session.skipped: после перезагрузки упражнение снова не потребуют.
+  const skipCurrentExercise = () => {
+    let ex = exercises.find(e => e.id === openId) || null;
+    if (!ex || currentIndex(ex) < 0) {
+      const t = nextTarget();
+      if (!t) { say('Все подходы уже закрыты'); return; }
+      ex = t.ex;
+    }
+    const rows = planRowsOf(ex);
+    const next = (typeof GymSkip !== 'undefined' && GymSkip.appendSkippedSets)
+      ? GymSkip.appendSkippedSets(skipped, ex.id, rows.length, (i) => !!loggedAt(ex.id, i) || isSkipped(ex.id, i))
+      : (() => {
+          const out = [...skipped];
+          for (let i = 0; i < rows.length; i++) {
+            const k = skipKey(ex.id, i);
+            if (loggedAt(ex.id, i) || out.includes(k)) continue;
+            out.push(k);
+          }
+          return out;
+        })();
+    const after = (typeof GymSkip !== 'undefined' && GymSkip.findNextOpen)
+      ? GymSkip.findNextOpen(exercises, planRowsOf, (exId, i) => !!loggedAt(exId, i), next)
+      : (() => {
+          for (const e of exercises) {
+            const erows = planRowsOf(e);
+            for (let i = 0; i < erows.length; i++) {
+              if (loggedAt(e.id, i) || next.includes(skipKey(e.id, i))) continue;
+              return { ex: e, row: erows[i], index: i };
+            }
+          }
+          return null;
+        })();
+    if (!after) {
+      const finishedAt = Date.now();
+      onSave({
+        ...session,
+        skipped: next,
+        restUntil: 0,
+        restTotal: 0,
+        finishedAt,
+        durationSec: Math.max(1, Math.round((finishedAt - (session.startedAt || finishedAt)) / 1000)),
+      });
+      setRestUntil(0);
+      say('Упражнение пропущено. Это было последнее — тренировка завершена');
+      onFinished(session.id);
+      return;
+    }
+    onSave({ ...session, skipped: next, restUntil: 0, restTotal: 0 });
+    setRestUntil(0);
+    setOpenId(after.ex.id);
+    announcedEx.current = after.ex.id;
+    say(`Упражнение пропущено. Дальше: ${gymSaySet(
       after.row,
       gymPctBase(after.ex, sessions, session.startedAt || Date.now()),
       after.ex.name,
@@ -42182,6 +42251,7 @@ function GymSessionView({ session, day, exercises, sessions, settings, playlists
 
     if (parsed.cmd === 'undo') { undoLast(); return; }
     if (parsed.cmd === 'skipSet') { skipCurrentSet(); return; }
+    if (parsed.cmd === 'skipExercise') { skipCurrentExercise(); return; }
     if (parsed.cmd === 'skipRest') { setRest(0); announceNext(); return; }
     if (parsed.cmd === 'finish') { requestFinish(); return; }
 
@@ -42431,7 +42501,9 @@ function GymSessionView({ session, day, exercises, sessions, settings, playlists
             <div className="gx-seg" aria-hidden="true">
               {exercises.map(e => {
                 const n = Math.max(1, planRowsOf(e).length);
-                const dn = new Set(loggedFor(e.id).map(s => s.setIndex || 0)).size;
+                const closed = new Set(loggedFor(e.id).map(s => s.setIndex || 0));
+                for (let i = 0; i < n; i++) if (isSkipped(e.id, i)) closed.add(i);
+                const dn = closed.size;
                 return <i key={e.id} className={e.id === fEx.id ? 'gx-cur' : ''} style={{ '--n': n, '--p': Math.min(1, dn / n) }}><b /></i>;
               })}
             </div>
@@ -42540,8 +42612,17 @@ function GymSessionView({ session, day, exercises, sessions, settings, playlists
               ) : (
                 <div className="gx-card gx-donec">
                   <div className="gx-dc-i"><GxIc n="check" s={38} sw={3} /></div>
-                  <div className="gx-dc-t">{fRows.length ? 'Упражнение готово' : 'Подходов в плане нет'}</div>
-                  <div className="gx-dc-s">{fRows.length ? finishWord(new Set(loggedFor(fEx.id).map(s => s.setIndex || 0)).size) + ' записано' : 'Добавьте подход вручную'}</div>
+                  {(() => {
+                    const loggedN = new Set(loggedFor(fEx.id).map(s => s.setIndex || 0)).size;
+                    const skippedN = fRows.filter((_, i) => isSkipped(fEx.id, i)).length;
+                    const allSkipped = fRows.length > 0 && loggedN === 0 && skippedN === fRows.length;
+                    return (
+                      <React.Fragment>
+                        <div className="gx-dc-t">{!fRows.length ? 'Подходов в плане нет' : allSkipped ? 'Упражнение пропущено' : 'Упражнение готово'}</div>
+                        <div className="gx-dc-s">{!fRows.length ? 'Добавьте подход вручную' : allSkipped ? 'Можно вернуть подходы сверху' : finishWord(loggedN) + ' записано'}</div>
+                      </React.Fragment>
+                    );
+                  })()}
                   <button className="gx-ghost-wide" onClick={() => { addExtraSet(fEx); gxTick(); }}>+ Ещё подход</button>
                 </div>
               )}
@@ -42615,6 +42696,7 @@ function GymSessionView({ session, day, exercises, sessions, settings, playlists
           <div className="gx-mrow"><span className="gx-mi"><GxIc n="dumb" s={19} /></span><span className="gx-mt"><b>Шаг веса</b><span>кг за одно нажатие «+» и «−»</span></span><GxSeg value={stepKg} onChange={(v) => onSetPref('gymStep', v)} options={[{ v: 0.5, t: '0.5' }, { v: 1, t: '1' }, { v: 2.5, t: '2.5' }]} /></div>
           {music.tracks.length > 0 && <div className="gx-mrow"><span className="gx-mi"><GxIc n="music" s={19} /></span><span className="gx-mt"><b>Музыка</b><span>{music.started ? (music.queueName || 'Играет') : 'Не включена'}</span></span><button className="gx-segc-btn" onClick={() => setSheet({ type: 'music' })}>{music.started ? 'Сменить' : 'Включить'}</button></div>}
           {fRow && <button className="gx-ghost-wide" onClick={() => { setSheet(null); skipCurrentSet(); }}><GxIc n="skip" s={16} /> Пропустить текущий подход</button>}
+          {fEx && currentIndex(fEx) >= 0 && <button className="gx-ghost-wide" onClick={() => { setSheet(null); skipCurrentExercise(); }}><GxIc n="skip" s={16} /> Пропустить упражнение</button>}
           <button className="gx-danger" onClick={requestFinish}>Завершить тренировку</button>
         </GxSheet>
       )}
@@ -42644,7 +42726,9 @@ function GymSessionView({ session, day, exercises, sessions, settings, playlists
           <div className="gx-exlist">
             {exercises.map((e, i) => {
               const total = planRowsOf(e).length;
-              const dn = new Set(loggedFor(e.id).map(s => s.setIndex || 0)).size;
+              const closed = new Set(loggedFor(e.id).map(s => s.setIndex || 0));
+              for (let j = 0; j < total; j++) if (isSkipped(e.id, j)) closed.add(j);
+              const dn = closed.size;
               const p = total ? Math.min(1, dn / total) : 0;
               const C = 2 * Math.PI * 15;
               return (
