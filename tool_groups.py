@@ -14,13 +14,14 @@ import re
 import threading
 import time
 
-ALWAYS = ("core", "plan", "bot_history", "widgets")
+ALWAYS = ("core", "plan", "bot_history", "dialog_images", "widgets")
 
 # группа → (название, инструменты точными именами, префиксы имён)
 GROUPS = {
     "core": {"title": "Данные и записи", "names": ["get_data", "navigate", "create_record", "update_record", "delete_record", "tools_more"], "prefixes": []},
     "plan": {"title": "Напоминания и плановые задачи", "names": [], "prefixes": ["plan_"]},
     "bot_history": {"title": "История нашего чата с ботом", "names": ["tg_bot_history"], "prefixes": []},
+    "dialog_images": {"title": "Фото из текущего чата с ботом", "names": ["dialog_images_list", "dialog_read_image"], "prefixes": []},
     "widgets": {"title": "HTML-виджеты в сообщениях", "names": ["tg_send_widget"], "prefixes": []},
     "house": {"title": "Канбан «Задачи»", "names": [], "prefixes": ["kanban_"]},
     "food": {"title": "Питание и готовка", "names": ["log_diet_compliance", "log_checklist_answer"], "prefixes": ["cooking_plan_"]},
@@ -56,6 +57,7 @@ GROUPS = {
 KEYWORDS = {
     "widgets": r"виджет|widget|интерактив|калькулятор|диаграмм|визуализ",
     "bot_history": r"истори|вспомни|помнишь|мы обсуждал|ты (?:писал|отвечал|говорил)|наш.{0,12}(?:чат|переписк|диалог)",
+    "dialog_images": r"скрин|фото|картинк|изображен|снимк|учитывай|все документ|посмотри.{0,20}(?:список|скрин|фото)|что на фото",
     "house": r"канбан|задач|доск|колонк|подзадач|в работу|сделать до",
     "food": r"диет|ккал|калор|готовк|продукт|порци|рацион|чеклист.{0,10}(питани|день)|завтрак|обед|ужин",
     "apple": r"календар|событи|встреч|напомин.{0,12}(apple|айфон|iphone)|в напоминани|reminders|на айфон|будильник|созвон",

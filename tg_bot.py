@@ -1245,6 +1245,20 @@ def recent_photos(chat_id) -> list:
     return [(name, data) for _, name, data in lst if Path(name).suffix.lower() in _PHOTO_EXT]
 
 
+def _photo_file_id(sizes) -> str:
+    ranked = _photo_candidates(sizes)
+    return str((ranked[0] or {}).get("file_id") or "") if ranked else ""
+
+
+def _remember_dialog_image(chat_id, data, name, message_id, file_id, caption, mime):
+    try:
+        import dialog_images
+        dialog_images.remember(chat_id, data, name=name, message_id=message_id,
+                               file_id=file_id, caption=caption, media_type=mime)
+    except Exception:
+        pass
+
+
 DOWNLOAD_ATTEMPTS = 5
 _GETFILE_TIMEOUT = 15
 # Фото: готовый JPEG возвращается сразу. Заглушка — следующий размер без паузы,
@@ -1602,6 +1616,9 @@ def extract_attachments(token: str, msg: dict, openai_key: str = ""):
         if data:
             images.append({"media_type": "image/jpeg", "b64": base64.b64encode(data).decode()})
             remember_file(chat_id, f"photo_{msg.get('message_id', '')}.jpg", data)
+            _remember_dialog_image(chat_id, data, f"photo_{msg.get('message_id', '')}.jpg",
+                                   msg.get("message_id"), _photo_file_id(msg.get("photo")),
+                                   msg.get("caption") or "", "image/jpeg")
         else:
             unsupported = "фото не удалось скачать (лимит бота — 20 МБ)"
     doc = msg.get("document")
@@ -1613,6 +1630,9 @@ def extract_attachments(token: str, msg: dict, openai_key: str = ""):
             unsupported = f"файл «{name}» не удалось скачать (лимит бота — 20 МБ)"
         else:
             remember_file(chat_id, name, data)   # чтобы можно было положить в задачу «Учёбы»
+            if looks_like_image(data) or mime in ("image/jpeg", "image/png", "image/webp", "image/gif"):
+                _remember_dialog_image(chat_id, data, name, msg.get("message_id"),
+                                       doc.get("file_id") or "", msg.get("caption") or "", mime)
             if mime in ("image/jpeg", "image/png", "image/webp", "image/gif") and not images:
                 images.append({"media_type": mime, "b64": base64.b64encode(data).decode()})
             else:

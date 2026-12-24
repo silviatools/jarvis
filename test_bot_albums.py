@@ -1,6 +1,9 @@
 """Фотоальбом обрабатывается одним ходом, включая частичные ошибки скачивания."""
 import base64
+import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import access_testing
@@ -264,6 +267,11 @@ class DownloadTests(unittest.TestCase):
             self.assertNotIn("secret-token", str(error.exception))
 
     def test_photo_uses_next_size_when_largest_is_not_ready(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = patch.dict(os.environ, {"DATA_DIR": tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
         bot._recent_files.clear()
         sizes = [
             {"file_id": "thumb", "file_unique_id": "nope", "file_size": 900, "width": 90, "height": 120},
