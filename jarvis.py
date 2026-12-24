@@ -8977,7 +8977,7 @@ def _assistant_chat_turn(token: str, chat_id, text: str, images: list, message_i
     shown, model_text = list(images or []), text
     skills = app.get("telegramSkills")
     if dialog_images.skill_on(skills):
-        shown = dialog_images.images_for_turn(chat_id, text, shown, token)
+        shown = dialog_images.images_for_turn(chat_id, text, shown, token, continuing=bool(history))
         model_text = text + dialog_images.turn_note(chat_id)
     turn = list(history) + [{"role": "user", "content": _user_turn_content(provider, model_text, shown)}]
 

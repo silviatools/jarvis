@@ -90,7 +90,8 @@ class DialogImagesTest(unittest.TestCase):
         self.assertTrue(dialog_images.TOOL_NAMES <= names)
         prompt = jarvis.build_assistant_system_prompt(self.app)
         self.assertIn("ФОТО ИЗ ЭТОГО ЧАТА С БОТОМ", prompt)
-        self.assertIn("учитывай все документы", prompt.lower())
+        self.assertIn("тот же диалог", prompt.lower())
+        self.assertIn("не написал", prompt.lower())
         self.assertEqual(tool_groups.group_of("dialog_read_image"), "dialog_images")
         self.assertIn("dialog_images", tool_groups.ALWAYS)
         self.assertEqual(tool_groups.unassigned(jarvis._assistant_tool_list(self.app, True)), [])
@@ -134,8 +135,7 @@ class DialogImagesTest(unittest.TestCase):
         self.assertEqual(download.call_args[0][1], "FILE5")
         self.assertEqual(base64.b64decode(seen["_image"]["b64"]), JPEG)
 
-    def test_followup_about_documents_gets_the_previous_screenshot(self):
-        dialog_images.remember(100, JPEG, name="photo_11.jpg", message_id=11, caption="задачи")
+    def _ask(self, text, mid):
         bodies = []
 
         def post(url, headers=None, json=None, timeout=None, **kw):
@@ -147,50 +147,41 @@ class DialogImagesTest(unittest.TestCase):
             return R({"choices": [{"message": {"content": "По скрину сумма 1500."}, "finish_reason": "stop"}],
                       "usage": {}})
 
-        bot.start_dialog(100, "Задачи")
-        with bot.chat_lock(100):
-            hist = bot.history_for(100)
-            hist.append({"role": "user", "content": "сколько заплатить [фото]"})
-            hist.append({"role": "assistant", "content": "по видимой части"})
-            bot.touch(100)
         saved = (bot.send_text, bot.api, jarvis.requests.post)
         bot.send_text = lambda *a, **k: [1]
         bot.api = lambda *a, **k: {}
         jarvis.requests.post = post
         try:
-            jarvis._handle_assistant_message("tok", 100, "учитывай все документы", [], 12)
+            jarvis._handle_assistant_message("tok", 100, text, [], mid)
         finally:
             bot.send_text, bot.api, jarvis.requests.post = saved
-        packed = json.dumps(bodies[-1], ensure_ascii=False)
+        return json.dumps(bodies[-1], ensure_ascii=False)
+
+    def test_followup_about_photo_content_does_not_need_a_special_phrase(self):
+        dialog_images.remember(100, JPEG, name="photo_11.jpg", message_id=11, caption="задачи")
+        bot.start_dialog(100, "Задачи")
+        with bot.chat_lock(100):
+            hist = bot.history_for(100)
+            hist.append({"role": "user", "content": "вот список [фото]"})
+            hist.append({"role": "assistant", "content": "вижу задачи"})
+            hist.append({"role": "user", "content": "кто исполнитель"})
+            hist.append({"role": "assistant", "content": "Ильгиз"})
+            bot.touch(100)
+        packed = self._ask("сколько нужно заплатить ильгизу?", 14)
         self.assertIn(base64.b64encode(JPEG).decode(), packed)
         self.assertIn("уже есть изображения", packed)
         self.assertNotIn("пришли их сюда", packed)
 
-    def test_unrelated_followup_does_not_resend_image_bytes(self):
+    def test_new_dialog_does_not_attach_old_photos_without_a_reference(self):
         dialog_images.remember(100, JPEG, name="photo_11.jpg", message_id=11)
-        bodies = []
-
-        def post(url, headers=None, json=None, timeout=None, **kw):
-            bodies.append(json or {})
-            return R({"choices": [{"message": {"content": "Ясно."}, "finish_reason": "stop"}], "usage": {}})
-
-        bot.start_dialog(100, "Задачи")
-        with bot.chat_lock(100):
-            hist = bot.history_for(100)
-            hist.append({"role": "user", "content": "сколько заплатить [фото]"})
-            hist.append({"role": "assistant", "content": "по видимой части"})
-            bot.touch(100)
-        saved = (bot.send_text, bot.api, jarvis.requests.post)
-        bot.send_text = lambda *a, **k: [1]
-        bot.api = lambda *a, **k: {}
-        jarvis.requests.post = post
-        try:
-            jarvis._handle_assistant_message("tok", 100, "какая завтра погода", [], 13)
-        finally:
-            bot.send_text, bot.api, jarvis.requests.post = saved
-        packed = json.dumps(bodies[-1], ensure_ascii=False)
+        packed = self._ask("какая завтра погода", 20)
         self.assertNotIn(base64.b64encode(JPEG).decode(), packed)
         self.assertIn("уже есть изображения", packed)
+
+    def test_new_dialog_still_reads_photo_when_the_question_points_to_it(self):
+        dialog_images.remember(100, JPEG, name="photo_11.jpg", message_id=11)
+        packed = self._ask("что на скрине", 21)
+        self.assertIn(base64.b64encode(JPEG).decode(), packed)
 
     def test_loop_reads_saved_image_through_the_tool(self):
         dialog_images.remember(100, PNG, name="scan.png", message_id=8)
