@@ -53,6 +53,7 @@ import calendar_ics
 import card_ledger
 import cars_parking
 import notes_docs
+import dialog_images
 from foods_data import FOODS, FOOD_CATEGORIES
 from off_products_data import OFF_PRODUCTS
 
@@ -1223,9 +1224,10 @@ Jarvis — резервная копия проекта и данных
 def _static_forbidden(path: Path) -> bool:
     """Файлы, которые нельзя отдать по HTTP и нельзя класть в архив кода."""
     name = path.name
-    if name in (route_skill.KEYS_NAME, route_skill.KEYS_NAME + ".tmp", "jarvis_max_user.json", "jarvis_notes.json", "jarvis_notes.json.tmp") or name.startswith("jarvis_max_user."):
+    if name in (route_skill.KEYS_NAME, route_skill.KEYS_NAME + ".tmp", "jarvis_max_user.json", "jarvis_notes.json", "jarvis_notes.json.tmp",
+                dialog_images.STORE_NAME, dialog_images.STORE_NAME + ".tmp") or name.startswith("jarvis_max_user."):
         return True
-    return "jarvis_max" in path.parts or "jarvis_notes" in path.parts
+    return "jarvis_max" in path.parts or "jarvis_notes" in path.parts or dialog_images.FILES_DIR_NAME in path.parts
 
 
 def build_backup_zip() -> bytes:
@@ -1244,7 +1246,8 @@ def build_backup_zip() -> bytes:
                       "jarvis_study_chats_state.json", "jarvis_anchors.json", "jarvis_market.json", "jarvis_market_pc.json", "jarvis_moodle_reports.json", "jarvis_browse.json", "jarvis_wb_pickup.json", "jarvis_ozon_pickup.json", "jarvis_tg_history.sqlite3",
                       "jarvis_webpush.json", "jarvis_tg_watch.json", "jarvis_mail.json", "jarvis_plan_tasks.json", "jarvis_ai_usage.jsonl", "jarvis_ai_diag.jsonl", "jarvis_routes.json", "jarvis_health_drafts.json",
                       "jarvis_newspaper_cache.json", "jarvis_newspaper_state.json", "jarvis_newspaper_latest.html",
-                      "jarvis_newspaper_latest.pdf", "jarvis_newspaper_latest.png", "jarvis_card_ledger.json", "jarvis_study_journals.json", "jarvis_cars.json", "jarvis_notes.json", "jarvis_ai_review.json", "jarvis_tg_access.json"}
+                      "jarvis_newspaper_latest.pdf", "jarvis_newspaper_latest.png", "jarvis_card_ledger.json", "jarvis_study_journals.json", "jarvis_cars.json", "jarvis_notes.json", "jarvis_ai_review.json", "jarvis_tg_access.json",
+                      dialog_images.STORE_NAME}
 
         # 1. Project code — every file directly in the script's directory
         #    (skips subdirectories, e.g. .git, so no VCS history is dragged in;
@@ -1269,7 +1272,7 @@ def build_backup_zip() -> bytes:
                     add_file(fp, f"data/{fname}")
 
         # 3. User-uploaded content (body photos, mode training-program files)
-        for sub in ("photos", "files", "jarvis_cars", "jarvis_notes"):
+        for sub in ("photos", "files", "jarvis_cars", "jarvis_notes", dialog_images.FILES_DIR_NAME):
             d = DATA_DIR / sub
             if d.exists():
                 for f in sorted(d.rglob("*")):
@@ -7446,6 +7449,7 @@ def _prompt_sections(app, with_tg: bool, groups) -> str:
         (widget_skill.prompt_section(st) if on("widgets") else "")
         + (deck_skill.prompt_section(st) if deck_skill and on("deck") else "")
         + (tg_history.prompt_section(st) if on("bot_history") else "")
+        + (dialog_images.prompt_section(st) if on("dialog_images") else "")
         + (moodle_skill.prompt_section(st) if on("study") and not guest else "")
         + (browse_skill.prompt_section(st) if on("browse") and not guest else "")
         + (study_skills.prompt_section(st) if study_skills and on("study") else "")
@@ -7557,6 +7561,9 @@ def execute_assistant_tool(name: str, inp: dict, app: dict, site_url: str, with_
                                   _bot_history_remote)
     if name in notes_docs.TOOL_NAMES:
         return notes_docs.execute(name, inp, (app or {}).get("telegramSkills"))
+    if name in dialog_images.TOOL_NAMES:
+        return dialog_images.execute(name, inp, (app or {}).get("telegramSkills"),
+                                     tg_bot.get_ctx() if tg_bot else None)
     if name in cars_parking.TOOL_NAMES:
         if not _parking_owner_ok():
             return {"error": "Резидентские разрешения доступны только владельцу."}
@@ -7995,7 +8002,7 @@ _LOOP_FALLBACK = {"maxSteps": 8, "sameCallRetries": 0, "errorStop": 4, "resultMa
                   "openaiTimeout": 90, "openaiHeavyTimeout": 240, "openaiTimeoutRetries": 1,
                   "openaiHeavyChars": 40000, "fileReadChars": 60000}
 # Чтения, повтор которых с теми же аргументами и без записей между ними ничего не даёт: модель уже получила эти данные выше.
-_READ_TOOLS = {"get_data", "get_weather", "calendar_list", "calendar_list_events", "reminders_list", "study_schedule", "browse_tabs", "browse_status"}
+_READ_TOOLS = {"get_data", "get_weather", "calendar_list", "calendar_list_events", "reminders_list", "study_schedule", "browse_tabs", "browse_status", "dialog_images_list", "dialog_read_image"}
 _NEUTRAL_TOOLS = {"tools_more", "navigate"}
 # Результаты чтения файлов и вложений не обрезаем: пользователь просит разобрать документ целиком.
 _NO_TRUNC_TOOL = re.compile(r"attachment|_read$|read_file|get_file|received_file|file_read")
@@ -8359,7 +8366,7 @@ class _TurnState:
         else:
             self.adopt(name)
             try:
-                with notes_docs.vision_scope(self._sees_images()):
+                with notes_docs.vision_scope(self._sees_images()), dialog_images.vision_scope(self._sees_images()):
                     output = execute_assistant_tool(name, inp, self.app, site_url, self.with_tg)
             except Exception as e:
                 exc = e
@@ -8967,7 +8974,12 @@ def _assistant_chat_turn(token: str, chat_id, text: str, images: list, message_i
 
     # В историю идёт чистый текст; картинка нужна только текущему ходу.
     stored_text = text + (" [фото]" if images else "")
-    turn = list(history) + [{"role": "user", "content": _user_turn_content(provider, text, images)}]
+    shown, model_text = list(images or []), text
+    skills = app.get("telegramSkills")
+    if dialog_images.skill_on(skills):
+        shown = dialog_images.images_for_turn(chat_id, text, shown, token)
+        model_text = text + dialog_images.turn_note(chat_id)
+    turn = list(history) + [{"role": "user", "content": _user_turn_content(provider, model_text, shown)}]
 
     ctx = tg_bot.Ctx(token, chat_id, message_id)
     ctx.openai_key = find_openai_key(settings)   # картинки рисует OpenAI
@@ -9203,6 +9215,7 @@ def _assistant_tool_list_all(app, with_tg: bool) -> list:
         _max_tools_for(app, with_tg) + \
         _study_skill_tools(app) + (_study_journal_tools(app) if study_journal else []) + _market_skill_tools(app) + _watch_skill_tools(app, with_tg) + _mail_skill_tools(app) + \
         _plan_skill_tools(app) + (tg_history.TOOLS if tg_history.skill_on((app or {}).get("telegramSkills")) else []) + \
+        (dialog_images.TOOLS if dialog_images.skill_on((app or {}).get("telegramSkills")) else []) + \
         (health_skill.TOOLS if health_skill and health_skill.skill_on((app or {}).get("telegramSkills")) else []) + \
         (route_skill.TOOLS if route_skill.skill_on((app or {}).get("telegramSkills")) and
          (not tg_bot or tg_bot.get_ctx() is None or (tg_user and tg_user.is_owner_chat(tg_bot.get_ctx().chat_id))) else []) + \
@@ -9333,6 +9346,7 @@ def assistant_skills_catalog() -> list:
         + (market_skill.SKILLS if market_skill else [])
         + wb_watch_skill.SKILLS
         + tg_history.SKILLS
+        + dialog_images.SKILLS
         + widget_skill.SKILLS
         + (tg_watch_skill.SKILLS if tg_watch_skill else [])
         + (mail_skill.SKILLS if mail_skill else [])
