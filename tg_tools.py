@@ -14,6 +14,7 @@ Telethon (tg_user.py держит вход и соединение), схемы 
 import asyncio
 import copy
 import json
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -211,6 +212,28 @@ def _msg_dict(m, me_id) -> dict:
     return out
 
 
+_DIALOG_DASHES = str.maketrans({
+    "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-",
+    "\u2014": "-", "\u2015": "-", "\u2212": "-", "\u2043": "-",
+})
+
+
+def fold_dialog_text(value) -> str:
+    """Имя чата для поиска: регистр, разные тире и пробелы вокруг них не различаются."""
+    s = str(value or "").casefold().translate(_DIALOG_DASHES)
+    s = re.sub(r"[\s\-]+", " ", s)
+    return s.strip()
+
+
+def dialog_query_hit(query, name, username="") -> bool:
+    q = fold_dialog_text(query).lstrip("@")
+    if not q:
+        return True
+    title = fold_dialog_text(name)
+    uname = fold_dialog_text(username).lstrip("@")
+    return q == title or q in title or bool(uname and (q == uname or q in uname))
+
+
 def _peer_text(peer) -> str:
     """id диалога Telethon приходит числом, @username и название — строкой."""
     if isinstance(peer, bool) or peer is None:
@@ -244,12 +267,12 @@ async def _resolve(client, peer):
             return await client.get_entity(int(peer))
         except Exception:
             pass
-    q = peer.lstrip("@").lower()
+    q = fold_dialog_text(peer).lstrip("@")
     best = None
     for d in (await _load(client))["dialogs"]:
-        name = (d.name or "").lower()
-        uname = (getattr(d.entity, "username", "") or "").lower()
-        if q == name or q == uname:
+        name = fold_dialog_text(d.name)
+        uname = fold_dialog_text(getattr(d.entity, "username", "")).lstrip("@")
+        if q == name or (uname and q == uname):
             return d.entity
         if best is None and (q in name or (uname and q in uname)):
             best = d.entity
@@ -392,7 +415,7 @@ def list_folders(with_chats=False) -> dict:
 def list_dialogs(query="", limit=30, kind="", folder="", unread_only=False, archived=None, pinned_only=False, muted=None,
                  include_muted=False) -> dict:
     limit = max(1, min(int(limit or 30), 100))
-    q = (query or "").strip().lower().lstrip("@")
+    q = (query or "").strip()
 
     async def _go():
         c = await _get_client()
@@ -418,8 +441,8 @@ def list_dialogs(query="", limit=30, kind="", folder="", unread_only=False, arch
                 continue  # без явного запроса архив не мешает
             if pinned_only and not d.pinned:
                 continue
-            uname = (getattr(d.entity, "username", "") or "").lower()
-            if q and q not in (d.name or "").lower() and q not in uname:
+            uname = getattr(d.entity, "username", "") or ""
+            if q and not dialog_query_hit(q, d.name, uname):
                 continue
             pool.append(d)
             m = _muted(d)

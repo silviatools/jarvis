@@ -198,17 +198,52 @@ class WatchTest(unittest.TestCase):
         self.assertTrue(blurry_save["ask"])
         self.assertFalse(any(a.get("alias") == "Света" for a in tg_watch_skill.alias_list()["aliases"]))
 
-    def test_warehouse_name_asks_instead_of_starting(self):
+    def test_warehouse_title_hyphen_and_loose_phrase_start_watch(self):
         self._sub()
-        rows = _dialogs() + [{"id": 4, "title": "Склад — Смирновская", "username": "", "type": "group"}]
-        tg_watch_skill.live_search = lambda query: {"dialogs": rows, "matched": len(rows)}
-        asked = tg_watch_skill.start("склад на смирновской", 30, now=1_700_000_000)
+        title = "Склад — Смирновская"
+        rows = _dialogs() + [{"id": 4, "title": title, "username": "", "type": "group"}]
+        self.latest[4] = 40
+        calls = []
+
+        def fake_list(query="", limit=30, **kwargs):
+            calls.append(query)
+            hit = [d for d in rows if tg_tools.dialog_query_hit(query, d.get("title"), d.get("username"))]
+            return {"dialogs": hit[:limit], "summary": {"matched_chats": len(hit)}}
+
+        previous = tg_tools.list_dialogs
+        tg_tools.list_dialogs = fake_list
+        tg_watch_skill.live_search = self._search
+        now = 1_700_000_000
+        try:
+            self.assertTrue(tg_tools.dialog_query_hit("Склад - Смирновская", title))
+            self.assertFalse(tg_tools.dialog_query_hit(
+                "включи пуш уведомления из рабочей беседы с складом на смирновской на 30 минут", title))
+            for name in (
+                "Склад - Смирновская",
+                "склад на смирновской",
+                "включи пуш уведомления из рабочей беседы с складом на смирновской на 30 минут",
+            ):
+                tg_watch_skill._update(watches={}, aliases={})
+                started = tg_watch_skill.start(name, 30, now=now)
+                self.assertTrue(started["ok"], started)
+                self.assertEqual(started["peer_id"], 4)
+                self.assertEqual(started["minutes"], 30)
+                self.assertEqual(started["title"], title)
+                self.assertIn("не менял", started["message"])
+                self.assertEqual(tg_watch_skill._load()["4"]["until"], now + 30 * 60)
+            self.assertTrue(any(q and "склад" in str(q).casefold() for q in calls))
+        finally:
+            tg_tools.list_dialogs = previous
+
+        both = rows + [{"id": 5, "title": "Склад - Смирновская новая", "username": "", "type": "group"}]
+        tg_watch_skill.live_search = lambda query: {"dialogs": both, "matched": len(both)}
+        asked = tg_watch_skill.start("склад на смирновской", 30, now=now)
         self.assertTrue(asked["ask"])
         self.assertFalse(asked["ok"])
-        self.assertIn("Склад — Смирновская", asked["message"])
-        self.assertNotIn("звук", asked["message"].lower())
-        self.assertEqual(tg_watch_skill._load(), {})
-        self.assertEqual(tg_watch_skill.alias_list()["aliases"], [])
+        self.assertGreaterEqual(len(asked["matches"]), 2)
+        short = tg_watch_skill.pick_dialog("Склад", rows)
+        self.assertFalse(short["ok"])
+        self.assertTrue(short["ambiguous"])
 
     def test_stop_and_list(self):
         self._sub()

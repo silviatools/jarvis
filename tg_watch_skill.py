@@ -56,7 +56,7 @@ TOOLS = [
          "Включить временную слежку за диалогом, группой или каналом личного Telegram. "
          "Просьба включить пуш или уведомления из чата, беседы, группы или канала на время "
          "(«включи пуш уведомления», «уведомления на полчаса») — этот инструмент, не tg_mute_chat и не звук самого Telegram. "
-         "name — имя так, как сказал пользователь. minutes — срок в минутах; не передавай, если срок не назван (будет 30). "
+         "name — имя так, как сказал пользователь: можно неточную фразу («склад на смирновской»), дефис и тире в названии одно и то же. minutes — срок в минутах; не передавай, если срок не назван (будет 30). "
          "Несколько диалогов — несколько вызовов. Если ответ с ask:true (имя размыто, никого нет или несколько) — "
          "не включай и не выбирай сам: коротко переспроси и перечисли matches как «имя — личный/группа/канал». "
          "Когда пользователь подтвердил вариант, вызови снова с тем же name и peer_id выбранного диалога: "
@@ -117,6 +117,7 @@ PROMPT = (
     "tg_watch_alias_delete(alias), tg_watch_alias_rename(alias, new_alias). "
     "Просьба включить уведомления по диалогу, группе или каналу на время («включи на полчаса уведомления в диалоге со Светланой») — "
     "это слежка через личный аккаунт, а не настройки уведомлений Telegram: их не включай и не меняй. "
+    "В name передай чат как сказал пользователь, даже если фраза неточная: инструмент сам ищет диалог, дефис и тире не различает. "
     "Пока окно открыто, новые входящие от других людей уходят пушем в приложение Джарвис. Свои исходящие не дублируются. "
     "Срок передай в minutes, как сказал пользователь; не назвал срок — не передавай minutes (будет 30 минут). "
     "Несколько диалогов можно включить одновременно, каждый своим вызовом. "
@@ -265,6 +266,58 @@ def _tokens(value: str) -> list:
     return [t for t in re.split(r"[^\w@]+", _norm(value)) if t]
 
 
+_WATCH_STOP = {
+    "включи", "включить", "включай", "пуш", "пуши", "пуша", "пушей",
+    "уведомления", "уведомление", "уведомлений", "уведомляй",
+    "минут", "минуты", "минуту", "полчаса", "часа", "часов",
+    "рабочей", "рабочая", "рабочую", "работе", "работа",
+    "беседы", "беседа", "беседе", "беседу", "беседой",
+    "диалог", "диалога", "диалоге", "диалогом",
+    "чат", "чата", "чате", "чатом", "группа", "группы", "группе", "группой",
+    "канал", "канала", "канале", "каналом",
+    "телеграм", "telegram", "пожалуйста", "сейчас",
+}
+
+
+def _content_tokens(query: str) -> list:
+    out = []
+    for tok in _tokens(query):
+        tok = tok.lstrip("@")
+        if len(tok) < 4 or tok.isdigit() or tok in _WATCH_STOP:
+            continue
+        out.append(tok)
+    return out
+
+
+def _token_stems(tok: str) -> list:
+    stems = [tok]
+    if len(tok) >= 6:
+        stems.append(tok[:-1])
+    if len(tok) >= 7:
+        stems.append(tok[:-2])
+    seen, out = set(), []
+    for s in stems:
+        if len(s) >= 4 and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def _token_hits(tok: str, dialog: dict) -> bool:
+    title = _norm(dialog.get("title"))
+    username = _norm(dialog.get("username")).lstrip("@")
+    hay = title + " " + username
+    for stem in _token_stems(tok):
+        if stem in hay:
+            return True
+    t_tokens = [t for t in _tokens(title) + ([username] if username else []) if len(t) >= 3]
+    for stem in _token_stems(tok):
+        for tt in t_tokens:
+            if tt.startswith(stem) or stem.startswith(tt):
+                return True
+    return False
+
+
 def _related(query: str, dialog: dict) -> bool:
     """Подстрока, общий префикс слова или уменьшительное («Света» → «Светлана»). Само по себе слежку не включает."""
     q = _norm(query).lstrip("@")
@@ -304,6 +357,13 @@ def pick_dialog(query: str, dialogs: list, allow_partial: bool = False) -> dict:
         return {"ok": True, "dialog": exact[0]}
     if len(exact) > 1:
         return {"ok": False, "ambiguous": True, "matches": exact}
+    needles = _content_tokens(query)
+    if len(needles) >= 2:
+        strong = [d for d in (dialogs or []) if all(_token_hits(tok, d) for tok in needles)]
+        if len(strong) == 1:
+            return {"ok": True, "dialog": strong[0]}
+        if len(strong) > 1:
+            return {"ok": False, "ambiguous": True, "matches": strong}
     if allow_partial and len(partial) == 1:
         return {"ok": True, "dialog": partial[0]}
     if partial:
@@ -411,9 +471,21 @@ def list_watches(now=None) -> dict:
 
 def live_search(query: str) -> dict:
     import tg_tools
-    res = tg_tools.list_dialogs(query=query, limit=100, include_muted=True) or {}
-    dialogs = res.get("dialogs") or []
-    matched = (res.get("summary") or {}).get("matched_chats", len(dialogs))
+    q = (query or "").strip()
+    res = tg_tools.list_dialogs(query=q, limit=100, include_muted=True) or {}
+    dialogs = list(res.get("dialogs") or [])
+    matched = int((res.get("summary") or {}).get("matched_chats", len(dialogs)) or 0)
+    if q and not dialogs:
+        seen = {}
+        for tok in _content_tokens(q):
+            for stem in _token_stems(tok):
+                hit = tg_tools.list_dialogs(query=stem, limit=100, include_muted=True) or {}
+                for d in hit.get("dialogs") or []:
+                    pid = d.get("id")
+                    if pid is not None:
+                        seen[pid] = d
+        dialogs = list(seen.values())
+        matched = len(dialogs)
     return {"dialogs": dialogs, "matched": matched}
 
 
