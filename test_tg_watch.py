@@ -11,7 +11,9 @@ import unittest
 from pathlib import Path
 
 import jarvis
+import tg_tools
 import tg_watch_skill
+import tool_groups
 import webpush
 
 AUTH = "SuperAuthSecret99"
@@ -195,6 +197,18 @@ class WatchTest(unittest.TestCase):
         blurry_save = tg_watch_skill.alias_save("Света")
         self.assertTrue(blurry_save["ask"])
         self.assertFalse(any(a.get("alias") == "Света" for a in tg_watch_skill.alias_list()["aliases"]))
+
+    def test_warehouse_name_asks_instead_of_starting(self):
+        self._sub()
+        rows = _dialogs() + [{"id": 4, "title": "Склад — Смирновская", "username": "", "type": "group"}]
+        tg_watch_skill.live_search = lambda query: {"dialogs": rows, "matched": len(rows)}
+        asked = tg_watch_skill.start("склад на смирновской", 30, now=1_700_000_000)
+        self.assertTrue(asked["ask"])
+        self.assertFalse(asked["ok"])
+        self.assertIn("Склад — Смирновская", asked["message"])
+        self.assertNotIn("звук", asked["message"].lower())
+        self.assertEqual(tg_watch_skill._load(), {})
+        self.assertEqual(tg_watch_skill.alias_list()["aliases"], [])
 
     def test_stop_and_list(self):
         self._sub()
@@ -557,7 +571,7 @@ class AssistantLoopTest(unittest.TestCase):
             os.environ["DATA_DIR"] = self._old_dir
         self.tmp.cleanup()
 
-    def _run(self, provider, skills, with_tg=True):
+    def _run(self, provider, skills, with_tg=True, phrase="включи уведомления", groups=None, compact=False):
         captured = {}
 
         class Resp:
@@ -579,13 +593,16 @@ class AssistantLoopTest(unittest.TestCase):
 
         orig = jarvis.requests.post
         jarvis.requests.post = fake_post
-        app = {"telegramSkills": skills, "knowledgeNotes": [], "settings": {}}
-        history = [{"role": "user", "content": "включи уведомления"}]
+        settings = {"aiModels": {"toolGroups": groups is not None, "compactPrompt": compact}}
+        app = {"telegramSkills": skills, "knowledgeNotes": [], "settings": settings}
+        history = [{"role": "user", "content": phrase}]
         try:
             if provider == "claude":
-                text, _links = jarvis._assistant_loop_claude(history, "k", "m", app, "http://localhost", with_tg)
+                text, _links = jarvis._assistant_loop_claude(
+                    history, "k", "m", app, "http://localhost", with_tg, groups=groups, compact=compact)
             else:
-                text, _links = jarvis._assistant_loop_openai(history, "k", "m", app, "http://localhost", with_tg)
+                text, _links = jarvis._assistant_loop_openai(
+                    history, "k", "m", app, "http://localhost", with_tg, groups=groups, compact=compact)
         finally:
             jarvis.requests.post = orig
         self.assertEqual(text, "готово")
@@ -635,6 +652,43 @@ class AssistantLoopTest(unittest.TestCase):
             "tg_watch_start", {"name": "Светлана"},
             {"telegramSkills": {tg_watch_skill.SKILL_ID: False}}, "", True)
         self.assertIn("выключен", gone["error"])
+
+    def test_grouped_push_phrases_get_watch(self):
+        incident = "включи пуш уведомления из рабочей беседы с складом на смирновской на 30 минут"
+        example = "включи на полчаса уведомления в диалоге со Светланой"
+        skills = {"organize": True, "danger": True, tg_watch_skill.SKILL_ID: True}
+        for phrase in (incident, example):
+            groups = tool_groups.pick(phrase)
+            self.assertIn("tg_watch", groups, phrase)
+            self.assertIn("tg_read", groups, phrase)
+            self.assertNotIn("tg_org", groups, phrase)
+            for provider in ("claude", "openai"):
+                names, system = self._run(
+                    provider, skills, phrase=phrase, groups=groups, compact=True)
+                self.assertIn("tg_watch_start", names, phrase)
+                self.assertNotIn("tg_mute_chat", names, phrase)
+                self.assertIn("ВРЕМЕННЫЕ ПУШИ", system, phrase)
+                self.assertNotIn("tg_mute_chat", system, phrase)
+        self.assertNotIn("tg_watch", tool_groups.pick("уведомления разрешены"))
+        self.assertNotIn("tg_watch", tool_groups.pick("какая погода завтра"))
+        self.assertNotIn("tg_watch", tool_groups.pick("пушкин"))
+
+        read_only = tg_tools.prompt_section(skills, groups={"tg_read"})
+        self.assertIn("tg_list_dialogs", read_only)
+        self.assertNotIn("tg_mute_chat", read_only)
+        self.assertIn("временная слежка", read_only)
+        org = tg_tools.prompt_section(skills, groups={"tg_read", "tg_org"})
+        self.assertIn("tg_mute_chat", org)
+        self.assertIn("звук", org)
+        full = tg_tools.prompt_section(skills)
+        self.assertIn("tg_mute_chat", full)
+
+        start = next(t for t in tg_watch_skill.TOOLS if t["name"] == "tg_watch_start")
+        self.assertIn("пуш", start["description"])
+        self.assertIn("tg_mute_chat", start["description"])
+        mute = next(t for t in tg_tools.TG_TOOLS if t["name"] == "tg_mute_chat")
+        self.assertIn("tg_watch_start", mute["description"])
+        self.assertIn("звук", mute["description"])
 
     def test_catalog_backup_and_wire(self):
         skill = next(s for s in jarvis.assistant_skills_catalog() if s["id"] == tg_watch_skill.SKILL_ID)

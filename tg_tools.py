@@ -1835,7 +1835,7 @@ TG_TOOLS = [
        {"peer": PEER, "confirmed": CONF}, ["peer"]),
     _t("tg_archive_chat", "Отправить чат в архив / вернуть из архива. Только после согласия (confirmed:true).",
        {"peer": PEER, "archive": ("boolean", "false — вернуть из архива."), "confirmed": CONF}, ["peer"]),
-    _t("tg_mute_chat", "Отключить/включить уведомления чата: hours=-1 навсегда, 0 включить звук, N — на N часов. Только после согласия (confirmed:true).",
+    _t("tg_mute_chat", "Звук уведомлений самого Telegram: hours=-1 выключить навсегда, 0 включить звук, N — выключить на N часов. Только если пользователь просит изменить звук Telegram. Временные пуши из чата на срок — tg_watch_start, не этот инструмент. Только после согласия (confirmed:true).",
        {"peer": PEER, "hours": ("number", "-1 навсегда, 0 включить, N часов."), "confirmed": CONF}, ["peer"]),
     _t("tg_pin_chat", "Закрепить чат в списке диалогов (или открепить: pin=false). Только после согласия (confirmed:true).",
        {"peer": PEER, "pin": ("boolean", "false — открепить."), "confirmed": CONF}, ["peer"]),
@@ -1943,15 +1943,37 @@ def skills_catalog() -> list:
     return [dict(s) for s in TG_SKILLS]
 
 
-def prompt_section(state=None) -> str:
-    """Кусок системного промпта ассистента про личный Telegram (только включённые навыки)."""
+def prompt_section(state=None, groups=None) -> str:
+    """Кусок системного промпта ассистента про личный Telegram (только включённые навыки).
+    groups — текущий набор групп хода; None — полный список. Инструменты чужой группы в текст не попадают."""
     tools = enabled_tools(state)
+    if groups is not None:
+        import tool_groups
+        tools = [t for t in tools if tool_groups.group_of(t["name"]) in groups]
     if not tools:
         return ""
     names = ", ".join(t["name"] for t in tools)
     has_search = any(t["name"] == "tg_search_messages" for t in tools)
+    has_mute = any(t["name"] == "tg_mute_chat" for t in tools)
+    watch_on = False
+    try:
+        import tg_watch_skill
+        watch_on = tg_watch_skill.skill_on(state)
+    except Exception:
+        watch_on = False
+    watch_rule = (
+        "Просьба на время получать сообщения чата, беседы, группы или канала "
+        "(«включи пуш уведомления», «уведомления на полчаса») — временная слежка Джарвиса, не звук Telegram. "
+        if watch_on else ""
+    )
+    mute_rule = (
+        "tg_mute_chat меняет только звук самого Telegram и только если пользователь прямо просит выключить или включить звук. "
+        if has_mute else
+        "Звук уведомлений самого Telegram в этом ходе не меняй. "
+    )
     return (
         "10. Личный Telegram пользователя (его аккаунт, не бот). Доступные инструменты: " + names + ". "
+        + watch_rule + mute_rule +
         "Читать и искать можно свободно. У пользователя есть ПАПКИ Telegram: tg_list_dialogs возвращает для каждого "
         "диалога поле folders — так ты знаешь, в какой папке он лежит; tg_list_folders показывает папки целиком. "
         "У чатов есть muted (уведомления выключены). ПРАВИЛО: на «какие новые сообщения», «что нового», «что непрочитано», "

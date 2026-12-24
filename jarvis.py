@@ -7460,7 +7460,7 @@ def _prompt_sections(app, with_tg: bool, groups) -> str:
         + (route_skill.prompt_section(st) if on("routes") and not guest else "")
         + (notes_docs.prompt_section(st) if on("notes") else "")
         + (cars_parking.prompt_section(st) if on("parking") and _parking_owner_ok() else "")
-        + (tg_tools.prompt_section(st) if with_tg and on(*tg_any) else "")
+        + (tg_tools.prompt_section(st, groups) if with_tg and on(*tg_any) else "")
         + (max_tools.prompt_section(st) if max_tools and _max_allowed(with_tg, st) and on("max_read") else "")
     )
 
