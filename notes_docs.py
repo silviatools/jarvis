@@ -6,10 +6,10 @@
   DATA_DIR/jarvis_notes.json  — документы
   DATA_DIR/jarvis_notes/      — вложения
 
-Ассистент умеет искать и читать (навык notes_docs). Текст вложений читается
-тем же file_tools.read_file, что вложения заданий «Учёбы». Фото прикладывается
+Ассистент ищет, читает, создаёт и правит документы (навык notes_docs). Текст вложений
+читается тем же file_tools.read_file, что вложения заданий «Учёбы». Фото прикладывается
 к ответу блоком _image, только если текущая модель его принимает. Видео, аудио
-и нечитаемый бинарный файл так и помечаются. Править документы инструментами нельзя.
+и нечитаемый бинарный файл так и помечаются. «Запиши» без «в базу данных» — сюда.
 """
 
 import base64
@@ -64,16 +64,20 @@ _SKIP = {
 }
 _BLOCK = {"p", "div", "h1", "h2", "h3", "li", "blockquote", "br", "pre", "hr"}
 
+WRITE_TOOLS = ("notes_create", "notes_update", "notes_delete")
+
 SKILLS = [
-    {"id": SKILL_ID, "title": "Документы в заметках", "risk": "read", "default": True,
-     "desc": ("Ассистент ищет и читает документы из Прочее → Заметки → Документы: "
+    {"id": SKILL_ID, "title": "Документы в заметках", "risk": "write", "default": True,
+     "desc": ("Ассистент ищет, читает, создаёт и правит документы в Прочее → Заметки → Документы: "
               "заметки с оформлением, фото, видео и любыми файлами. "
+              "Просьба «запиши» или «запиши номер» без слов «в базу данных» сохраняется сюда, а не в раздел «База данных». "
+              "Явное «запиши в базу данных» по-прежнему пишет в «Базу данных». "
               "Текст документа и текстовых вложений приходит обычными абзацами, без вёрстки. "
               "Файлы txt, pdf, docx и другие читаемые форматы читаются так же, как вложения заданий «Учёбы». "
               "Фото модель смотрит, только если сама принимает изображения; иначе в ответе будет, что фото не посмотреть. "
               "Видео, аудио и нечитаемый файл приходят с пометкой, что содержимое не разобрать. "
-              "Править, создавать и удалять документы этими инструментами нельзя: это делается в разделе на сайте."),
-     "tools": ["notes_search", "notes_read"]},
+              "Создание и правка — сразу, без отдельного подтверждения. Удаление — только после явного согласия."),
+     "tools": ["notes_search", "notes_read", "notes_create", "notes_update", "notes_delete"]},
 ]
 
 
@@ -106,11 +110,36 @@ TOOLS = [
          "id": _STR, "query": _STR,
          "file": {"type": "string", "description": "id или часть имени одного вложения"},
      }, "required": []}},
+    {"name": "notes_create",
+     "description": ("Создать документ в Прочее → Заметки → Документы. "
+                     "Вызывай на «запиши», «запиши номер», «сохрани», «запомни», если пользователь не сказал явно «в базу данных». "
+                     "title — короткое название; text — содержимое обычным текстом. "
+                     "Успех только если ok:true и есть doc.id. Не говори, что записал, пока инструмент это не подтвердил."),
+     "input_schema": {"type": "object", "properties": {
+         "title": _STR, "text": _STR,
+     }, "required": ["text"]}},
+    {"name": "notes_update",
+     "description": ("Изменить документ в Заметках. id — из notes_search. Либо query — название: "
+                     "один документ — правится он; несколько — needs_clarification. "
+                     "title — новое название. text — новый текст целиком, если append не true. "
+                     "append:true — дописать text в конец, не затирая прежнее. "
+                     "Успех только если ok:true. Не говори, что сохранил, пока инструмент это не подтвердил."),
+     "input_schema": {"type": "object", "properties": {
+         "id": _STR, "query": _STR, "title": _STR, "text": _STR,
+         "append": {"type": "boolean", "description": "true — дописать text в конец документа"},
+     }, "required": []}},
+    {"name": "notes_delete",
+     "description": ("Удалить документ из Заметок вместе с вложениями. id или query. "
+                     "Без confirmed:true ничего не удаляет и вернёт needs_confirmation — спроси пользователя."),
+     "input_schema": {"type": "object", "properties": {
+         "id": _STR, "query": _STR,
+         "confirmed": {"type": "boolean", "description": "true только после явного согласия пользователя"},
+     }, "required": []}},
 ]
 TOOL_NAMES = {t["name"] for t in TOOLS}
 
 PROMPT = (
-    "ДОКУМЕНТЫ В ЗАМЕТКАХ — notes_search, notes_read. "
+    "ДОКУМЕНТЫ В ЗАМЕТКАХ — notes_search, notes_read, notes_create, notes_update, notes_delete. "
     "Раздел Прочее → Заметки → Документы хранит заметки пользователя: оформленный текст, фото, видео и любые файлы.\n"
     "а) Вопрос про заметку, конспект или «что в документе» — сначала notes_search, затем notes_read по id. "
     "Не отвечай по памяти и не выдумывай текст.\n"
@@ -121,9 +150,16 @@ PROMPT = (
     "для остальных вызови notes_read с file=id.\n"
     "г) Видео, аудио и бинарный файл, который не прочитать, помечены unread. Назови имя, тип и размер и скажи, "
     "что содержимое разобрать нельзя. Не выдумывай, что внутри.\n"
-    "д) Создавать, править и удалять документы этими инструментами нельзя. Если просят изменить — скажи, что это в "
-    "Прочее → Заметки → Документы.\n"
-    "е) needs_clarification — несколько документов или вложений подошли. Перечисли названия и спроси, какое открыть. "
+    "д) «Запиши», «запиши номер», «сохрани», «запомни» без слов «в базу данных» — документ в Заметках: "
+    "notes_search по сути просьбы; нашёлся один подходящий — notes_update (append, если дописываешь); "
+    "нет — notes_create. Не пиши это в create_record(knowledgeNotes) и не в «Базу данных». "
+    "Явное «запиши в базу данных» / «сохрани в базу данных» — create_record или update_record коллекции knowledgeNotes.\n"
+    "е) Создание и правка — сразу, без вопроса «записать?». Удаление — notes_delete, сначала без confirmed, "
+    "потом после согласия с confirmed:true.\n"
+    "ж) Говори «записал» / «сохранил» только если инструмент вернул ok:true и id документа. "
+    "Ошибка, отказ или пустой ответ — так и скажи, не выдумывай сохранение. "
+    "Номер, который уже лежит в «Базе данных» или в сохранённых фактах, сам по себе не значит, что ты создал заметку.\n"
+    "з) needs_clarification — несколько документов или вложений подошли. Перечисли названия и спроси, какой открыть или править. "
     "Не склеивай их в один текст.\n\n"
 )
 
@@ -146,6 +182,12 @@ def execute(name: str, inp: dict, state) -> dict:
         return search_result(inp.get("query") or "", inp.get("limit"))
     if name == "notes_read":
         return read_result(inp.get("id") or "", inp.get("query") or "", inp.get("file") or "")
+    if name == "notes_create":
+        return create_result(inp)
+    if name == "notes_update":
+        return update_result(inp)
+    if name == "notes_delete":
+        return delete_result(inp)
     return {"error": "unknown tool"}
 
 
@@ -834,3 +876,139 @@ def read_result(doc_id: str, query: str, file_ref: str = "") -> dict:
         "message": "Подошло несколько документов. Уточни, какой открыть.",
         "docs": [_card(doc) for doc in found],
     }
+
+
+def _html_from_plain(text: str) -> str:
+    text = _clean(text, MAX_TEXT)
+    if not text:
+        return ""
+    blocks = []
+    for para in text.split("\n\n"):
+        lines = [html.escape(line) for line in para.split("\n")]
+        blocks.append("<p>" + "<br>".join(lines) + "</p>")
+    return "".join(blocks)
+
+
+def _title_from(title, text) -> str:
+    title = _clean(title, MAX_TITLE).replace("\n", " ")
+    if title:
+        return title
+    first = _clean(text, MAX_TITLE).split("\n", 1)[0].strip()
+    return first[:MAX_TITLE] or "Заметка"
+
+
+def _saved(doc: dict, created: bool) -> dict:
+    title = doc.get("title") or ""
+    excerpt = doc.get("excerpt") or _excerpt(doc.get("text") or "")
+    doc_id = doc.get("id")
+    return {
+        "ok": True,
+        "saved": True,
+        "created": created,
+        "doc": {"id": doc_id, "title": title, "excerpt": excerpt,
+                "updatedAt": doc.get("updatedAt") or 0},
+        "message": ("Создан документ в Заметках: " if created else "Обновлён документ в Заметках: ")
+                   + (title or str(doc_id or "")),
+    }
+
+
+def _pick_doc(doc_id: str, query: str, action: str):
+    """Один документ по id или query. Несколько — needs_clarification."""
+    doc_id = str(doc_id or "").strip()
+    query = str(query or "").strip()
+    if doc_id:
+        if not _ok_id(doc_id):
+            return None, {"ok": False, "error": "Неверный документ"}
+        with _lock:
+            doc = _find(_load(), doc_id)
+        if not doc:
+            return None, {"ok": False, "error": "Документ не найден"}
+        return doc, None
+    if not query:
+        return None, {"ok": False, "error": "Укажи id или название документа"}
+    found = _ranked(query, 8)
+    if not found:
+        return None, {"ok": False, "error": "Документ не найден"}
+    folded = _fold(query)
+    exact = [doc for doc in found if _fold(doc.get("title") or "") == folded]
+    picked = exact[0] if len(exact) == 1 else (found[0] if len(found) == 1 else None)
+    if picked is not None:
+        return picked, None
+    return None, {
+        "ok": True,
+        "needs_clarification": True,
+        "message": f"Подошло несколько документов. Уточни, какой {action}.",
+        "docs": [_card(doc) for doc in found],
+    }
+
+
+def create_result(inp: dict) -> dict:
+    inp = inp or {}
+    text = inp.get("text")
+    html_in = inp.get("html")
+    if text is not None and not isinstance(text, str):
+        return {"ok": False, "error": "Текст документа должен быть строкой"}
+    if html_in is not None and not isinstance(html_in, str):
+        return {"ok": False, "error": "Текст документа должен быть строкой"}
+    plain = _clean(text, MAX_TEXT) if isinstance(text, str) else ""
+    raw_html = html_in if isinstance(html_in, str) and html_in.strip() else _html_from_plain(plain)
+    if not raw_html and not plain:
+        return {"ok": False, "error": "Нечего записывать: нужен text"}
+    title = _title_from(inp.get("title"), plain or raw_html)
+    code, payload = create_doc({"title": title, "html": raw_html})
+    if code != 200:
+        return {"ok": False, "error": payload.get("error") or "Не удалось создать документ"}
+    return _saved(payload["doc"], True)
+
+
+def update_result(inp: dict) -> dict:
+    inp = inp or {}
+    doc, err = _pick_doc(inp.get("id") or "", inp.get("query") or "", "править")
+    if err:
+        return err
+    has_title = "title" in inp and inp.get("title") is not None
+    has_text = "text" in inp and inp.get("text") is not None
+    has_html = "html" in inp and inp.get("html") is not None
+    append = bool(inp.get("append"))
+    if not has_title and not has_text and not has_html:
+        return {"ok": False, "error": "Нечего сохранять"}
+    if has_text and not isinstance(inp.get("text"), str):
+        return {"ok": False, "error": "Текст документа должен быть строкой"}
+    if has_html and not isinstance(inp.get("html"), str):
+        return {"ok": False, "error": "Текст документа должен быть строкой"}
+    payload = {"id": doc["id"]}
+    if has_title:
+        payload["title"] = inp.get("title")
+    if has_html or has_text:
+        if has_html and str(inp.get("html") or "").strip():
+            piece = inp.get("html")
+        else:
+            piece = _html_from_plain(inp.get("text") or "")
+        if append:
+            payload["html"] = (doc.get("html") or "") + piece
+        else:
+            payload["html"] = piece
+    code, saved = save_doc(payload)
+    if code != 200:
+        return {"ok": False, "error": saved.get("error") or "Не удалось сохранить документ"}
+    return _saved(saved["doc"], False)
+
+
+def delete_result(inp: dict) -> dict:
+    inp = inp or {}
+    doc, err = _pick_doc(inp.get("id") or "", inp.get("query") or "", "удалить")
+    if err:
+        return err
+    title = doc.get("title") or doc.get("id")
+    if not inp.get("confirmed"):
+        return {
+            "ok": False,
+            "needs_confirmation": True,
+            "message": f"Удалить документ «{title}» из Заметок? Это нельзя отменить.",
+            "doc": {"id": doc.get("id"), "title": doc.get("title") or ""},
+        }
+    code, gone = delete_doc(doc["id"])
+    if code != 200:
+        return {"ok": False, "error": gone.get("error") or "Не удалось удалить документ"}
+    return {"ok": True, "deleted": True, "id": doc["id"], "title": title,
+            "message": f"Документ «{title}» удалён из Заметок."}

@@ -148,9 +148,15 @@ class NotesStoreTest(unittest.TestCase):
         prompt = jarvis.build_assistant_system_prompt(off, False)
         self.assertNotIn("ДОКУМЕНТЫ В ЗАМЕТКАХ", prompt)
         self.assertIn("выключен", jarvis.execute_assistant_tool("notes_search", {"query": "отпуск"}, off, "")["error"])
+        self.assertIn("выключен", jarvis.execute_assistant_tool("notes_create", {"text": "номер 1"}, off, "")["error"])
+        self.assertNotIn("notes_create", jarvis.build_assistant_system_prompt(off, False))
         on = app()
-        self.assertIn("ДОКУМЕНТЫ В ЗАМЕТКАХ", jarvis.build_assistant_system_prompt(on, False))
+        prompt = jarvis.build_assistant_system_prompt(on, False)
+        self.assertIn("ДОКУМЕНТЫ В ЗАМЕТКАХ", prompt)
+        self.assertIn("notes_create", prompt)
+        self.assertIn("в базу данных", prompt)
         self.assertIn("notes_read", {t["name"] for t in jarvis._assistant_tool_list(on, False)})
+        self.assertIn("notes_create", {t["name"] for t in jarvis._assistant_tool_list(on, False)})
         self.assertNotIn("ДОКУМЕНТЫ В ЗАМЕТКАХ", jarvis.build_assistant_system_prompt(on, False, groups={"weather"}))
         self.assertIn("ДОКУМЕНТЫ В ЗАМЕТКАХ", jarvis.build_assistant_system_prompt(on, False, groups={"notes"}))
         quiet = {t["name"] for t in tool_groups.filter_tools(jarvis._assistant_tool_list(on, False), {"core", "weather"})}
@@ -159,15 +165,111 @@ class NotesStoreTest(unittest.TestCase):
             jarvis._assistant_tool_list(on, False), tool_groups.pick("найди в заметках про отпуск"))}
         self.assertIn("notes_search", loud)
         self.assertIn("notes_read", loud)
+        save = {t["name"] for t in tool_groups.filter_tools(
+            jarvis._assistant_tool_list(on, False), tool_groups.pick("запиши номер 1975238"))}
+        self.assertIn("notes_create", save)
+        self.assertIn("notes_update", save)
         self.assertNotIn("notes", tool_groups.pick("какая погода завтра"))
         self.assertNotIn("notes", tool_groups.pick("документация к серверу"))
         self.assertIn("notes", tool_groups.pick("прочитай документ про отпуск"))
+        self.assertIn("notes", tool_groups.pick("запиши номер обращения"))
         self.assertEqual(tool_groups.unassigned(jarvis._assistant_tool_list(on, True)), [])
         row = next(s for s in jarvis.assistant_skills_catalog() if s["id"] == "notes_docs")
-        self.assertEqual(row["tools"], ["notes_search", "notes_read"])
-        self.assertEqual(row["risk"], "read")
+        self.assertEqual(row["tools"], ["notes_search", "notes_read", "notes_create", "notes_update", "notes_delete"])
+        self.assertEqual(row["risk"], "write")
         self.assertTrue(row["default"])
         self.assertEqual(set(row["tools"]), notes_docs.TOOL_NAMES)
+        voice = notes_docs.voice_payload({})
+        self.assertEqual({t["name"] for t in voice["tools"]}, notes_docs.TOOL_NAMES)
+        self.assertIn("notes_create", voice["prompt"])
+
+    def test_create_update_delete_and_honesty(self):
+        created = jarvis.execute_assistant_tool(
+            "notes_create", {"title": "Обращение", "text": "номер 1975238"}, app(), "")
+        self.assertTrue(created.get("ok"), created)
+        self.assertTrue(created.get("saved"))
+        self.assertTrue(created.get("created"))
+        doc_id = created["doc"]["id"]
+        self.assertTrue(doc_id)
+        self.assertIn("1975238", created["doc"]["excerpt"])
+        stored = notes_docs.list_docs()["docs"]
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["id"], doc_id)
+        read = jarvis.execute_assistant_tool("notes_read", {"id": doc_id}, app(), "")
+        self.assertIn("1975238", read["doc"]["text"])
+        empty = jarvis.execute_assistant_tool("notes_create", {"title": "пусто"}, app(), "")
+        self.assertFalse(empty.get("ok"))
+        self.assertFalse(empty.get("saved"))
+        self.assertEqual(len(notes_docs.list_docs()["docs"]), 1)
+        notes_docs.create_doc({"title": "Другое", "html": "<p>иное</p>"})
+        many = jarvis.execute_assistant_tool("notes_update", {"query": "е", "text": "x"}, app(), "")
+        self.assertTrue(many.get("needs_clarification"), many)
+        self.assertGreaterEqual(len(many["docs"]), 2)
+        appended = jarvis.execute_assistant_tool(
+            "notes_update", {"id": doc_id, "text": "статус: принято", "append": True}, app(), "")
+        self.assertTrue(appended.get("ok"), appended)
+        self.assertTrue(appended.get("saved"))
+        self.assertFalse(appended.get("created"))
+        again = notes_docs.read_result(doc_id, "")
+        self.assertIn("1975238", again["doc"]["text"])
+        self.assertIn("принято", again["doc"]["text"])
+        ask = jarvis.execute_assistant_tool("notes_delete", {"id": doc_id}, app(), "")
+        self.assertTrue(ask.get("needs_confirmation"))
+        self.assertEqual(len(notes_docs.list_docs()["docs"]), 2)
+        gone = jarvis.execute_assistant_tool("notes_delete", {"id": doc_id, "confirmed": True}, app(), "")
+        self.assertTrue(gone.get("ok"), gone)
+        self.assertTrue(gone.get("deleted"))
+        left = {d["title"] for d in notes_docs.list_docs()["docs"]}
+        self.assertEqual(left, {"Другое"})
+        state = app(knowledgeNotes=[])
+        db = jarvis.create_record_generic(state, "knowledgeNotes", {"title": "факт", "text": "это база"})
+        self.assertTrue(db.get("ok"), db)
+        self.assertEqual(state["knowledgeNotes"][0]["text"], "это база")
+        self.assertEqual(len(notes_docs.list_docs()["docs"]), 1)
+        self.assertIn("в базу данных", jarvis.build_assistant_system_prompt(app(), False))
+
+    def test_conversation_writes_inquiry_to_notes(self):
+        steps = [
+            {"type": "tool_use", "id": "t1", "name": "notes_create",
+             "input": {"title": "Обращение", "text": "номер обращения 1975238"}},
+            {"type": "text", "text": "Записал в Заметки: номер обращения 1975238."},
+        ]
+        seen = []
+
+        def post(url, headers=None, json=None, timeout=None, **kw):
+            body = json or {}
+            seen.append({t.get("name") for t in (body.get("tools") or [])})
+            step = steps.pop(0)
+            return Resp({"content": [step], "stop_reason": "end_turn" if step["type"] == "text" else "tool_use", "usage": {}})
+
+        state = app()
+        with patch.object(jarvis.requests, "post", side_effect=post):
+            text, _links = jarvis._assistant_loop_claude(
+                [{"role": "user", "content": "Запиши номер обращения 1975238"}],
+                "k", "claude-test", state, "", False)
+        self.assertIn("notes_create", seen[0])
+        self.assertIn("Заметки", text)
+        docs = notes_docs.list_docs()["docs"]
+        self.assertEqual(len(docs), 1)
+        self.assertIn("1975238", docs[0]["excerpt"])
+        self.assertEqual(state.get("knowledgeNotes") or [], [])
+
+    def test_failed_write_is_not_reported_as_saved(self):
+        steps = [
+            {"type": "tool_use", "id": "t1", "name": "notes_create", "input": {"title": "пусто"}},
+            {"type": "text", "text": "Не записал: нет текста."},
+        ]
+
+        def post(url, headers=None, json=None, timeout=None, **kw):
+            step = steps.pop(0)
+            return Resp({"content": [step], "stop_reason": "end_turn" if step["type"] == "text" else "tool_use", "usage": {}})
+
+        with patch.object(jarvis.requests, "post", side_effect=post):
+            text, _links = jarvis._assistant_loop_claude(
+                [{"role": "user", "content": "Запиши"}],
+                "k", "claude-test", app(), "", False)
+        self.assertIn("Не записал", text)
+        self.assertEqual(notes_docs.list_docs()["docs"], [])
 
     def test_conversation_searches_then_reads(self):
         created = notes_docs.create_doc({"title": "Отпуск", "html": "<p>В июне море, билеты куплены.</p>"})[1]["doc"]
@@ -319,7 +421,7 @@ class NotesStoreTest(unittest.TestCase):
         for needle in (
             "Документы", "notes-doc-new", "notes-doc-body", "Жирный", "Сим-карт пока нет",
             "id: 'docs'", "id: 'sims'", "ndSanitizePaste", "onPointerDown", "insertHTML",
-            "font-family: inherit !important",
+            "font-family: inherit !important", "notes_create", "в базу данных",
         ):
             self.assertIn(needle, html)
         old = jarvis.DATA_DIR
@@ -435,6 +537,14 @@ class NotesHttpTest(unittest.TestCase):
                                      {"name": "notes_read", "input": {"id": doc_id}}, cookie=True)
         self.assertEqual(code, 200, seen)
         self.assertEqual(base64.b64decode(seen["_image"]["b64"]), PNG)
+        code, written, _ = self.req("POST", "/api/notes/tool",
+                                    {"name": "notes_create", "input": {"title": "С сайта", "text": "голос или чат"}},
+                                    cookie=True)
+        self.assertEqual(code, 200, written)
+        self.assertTrue(written.get("saved"), written)
+        code, listed, _ = self.req("GET", "/api/notes", cookie=True)
+        titles = {d["title"] for d in listed["docs"]}
+        self.assertIn("С сайта", titles)
 
 
 CHROME = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
