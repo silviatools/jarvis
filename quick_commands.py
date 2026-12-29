@@ -1,8 +1,9 @@
 """Быстрые команды Telegram-бота.
 
 Пользователь сохраняет название и текст. В личном чате с ботом название
-(без учёта регистра) или кнопка в списке запускает сохранённый текст так,
-будто его только что набрали: дальше обычный цикл ассистента.
+(без учёта регистра), постоянная кнопка «⚡ Команды» или кнопка в списке
+запускает сохранённый текст так, будто его только что набрали: дальше
+обычный цикл ассистента.
 
 Создание, правка, список и удаление — инструменты ассистента и
 Настройки → Ассистент → «Быстрые команды».
@@ -36,6 +37,7 @@ MAX_COMMANDS = 40
 MAX_TITLE = 80
 MAX_TEXT = 4000
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,40}$")
+KEYBOARD_LABEL = "⚡ Команды"
 _MENU = re.compile(
     r"^(?:/commands(?:@\w+)?|/cmd(?:@\w+)?|быстрые команды|список быстрых команд)\s*[.!?]*$",
     re.I,
@@ -48,7 +50,8 @@ SKILLS = [
      "desc": (
          "Сохранённые команды для Telegram-бота: название и текст. В чате с ботом достаточно "
          "написать название или нажать кнопку в списке — выполнится сохранённый текст, как обычное "
-         "сообщение, со всеми навыками. Список в боте: «быстрые команды» или /commands. "
+         "сообщение, со всеми навыками. В чате владельца внизу кнопка «⚡ Команды»: она открывает список. "
+         "Список также: «быстрые команды» или /commands. "
          "Создать, изменить и удалить можно в этом чате или в Настройки → Ассистент → «Быстрые команды». "
          "Только владелец. Удаление — после подтверждения."
      ),
@@ -95,8 +98,8 @@ def prompt_section(state=None) -> str:
         return ""
     return (
         "БЫСТРЫЕ КОМАНДЫ (quick_cmd_list / quick_cmd_create / quick_cmd_update / quick_cmd_delete). "
-        "Это сохранённые названия для Telegram-бота. Пользователь пишет название в чат с ботом или жмёт кнопку "
-        "в списке «быстрые команды» — сервер сам подставляет сохранённый текст и выполняет его как обычное сообщение. "
+        "Это сохранённые названия для Telegram-бота. Пользователь пишет название в чат с ботом, жмёт «⚡ Команды» "
+        "внизу чата или кнопку в списке — сервер сам подставляет сохранённый текст и выполняет его как обычное сообщение. "
         "Не пересказывай текст команды вместо выполнения и не проси прислать его снова, если название уже совпало. "
         "«Создай быструю команду …» — quick_cmd_create с названием и полным текстом. "
         "Правка — quick_cmd_update, список — quick_cmd_list. Удаление — quick_cmd_delete сначала без confirmed, "
@@ -116,7 +119,7 @@ def store_path() -> Path:
 
 
 def _empty() -> dict:
-    return {"seeded": [], "commands": []}
+    return {"seeded": [], "commands": [], "keyboard_chat": ""}
 
 
 def _read() -> dict:
@@ -131,6 +134,7 @@ def _read() -> dict:
     return {
         "seeded": [str(x) for x in seeded] if isinstance(seeded, list) else [],
         "commands": [c for c in cmds if isinstance(c, dict)] if isinstance(cmds, list) else [],
+        "keyboard_chat": str(data.get("keyboard_chat") or ""),
     }
 
 
@@ -159,6 +163,8 @@ def _clean_title(title) -> str:
         raise ValueError(f"Название длиннее {MAX_TITLE} знаков.")
     if t.startswith("/"):
         raise ValueError("Название не должно начинаться со слэша.")
+    if _norm(t) == _norm(KEYBOARD_LABEL) or _norm(t) in ("быстрые команды", "список быстрых команд"):
+        raise ValueError("Это название занято кнопкой списка команд.")
     return t
 
 
@@ -220,7 +226,33 @@ def find_by_title(title: str):
 
 
 def is_menu_request(text: str) -> bool:
-    return bool(_MENU.match(str(text or "").strip()))
+    raw = str(text or "").strip()
+    return raw == KEYBOARD_LABEL or bool(_MENU.match(raw))
+
+
+def reply_keyboard() -> dict:
+    """Постоянная кнопка внизу чата. Нажатие присылает KEYBOARD_LABEL."""
+    return {
+        "keyboard": [[{"text": KEYBOARD_LABEL}]],
+        "resize_keyboard": True,
+        "is_persistent": True,
+    }
+
+
+def remove_keyboard() -> dict:
+    return {"remove_keyboard": True}
+
+
+def keyboard_chat() -> str:
+    with _lock:
+        return _read().get("keyboard_chat") or ""
+
+
+def set_keyboard_chat(chat_id) -> None:
+    with _lock:
+        data = _read()
+        data["keyboard_chat"] = "" if chat_id in (None, "") else str(chat_id)
+        _write(data)
 
 
 def match_invoke(text: str):

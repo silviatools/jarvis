@@ -86,7 +86,12 @@ class QuickCommandsTest(unittest.TestCase):
         self.assertIsNone(quick_commands.match_invoke("проверка"))
         self.assertTrue(quick_commands.is_menu_request("/commands"))
         self.assertTrue(quick_commands.is_menu_request("быстрые команды"))
+        self.assertTrue(quick_commands.is_menu_request(quick_commands.KEYBOARD_LABEL))
         self.assertFalse(quick_commands.is_menu_request(TITLE))
+        self.assertEqual(quick_commands.reply_keyboard()["keyboard"][0][0]["text"], quick_commands.KEYBOARD_LABEL)
+        self.assertTrue(quick_commands.reply_keyboard()["is_persistent"])
+        with self.assertRaises(ValueError):
+            quick_commands.create(quick_commands.KEYBOARD_LABEL, "не должно сохраниться")
         quick_commands.update({"title": TITLE, "new_title": "Склад вечером", "text": "другой текст"})
         self.assertIsNone(quick_commands.match_invoke(TITLE))
         self.assertEqual(quick_commands.match_invoke("Склад вечером")["text"], "другой текст")
@@ -106,7 +111,9 @@ class QuickCommandsTest(unittest.TestCase):
         self.assertTrue(quick_commands.TOOL_NAMES <= names)
         prompt = jarvis.build_assistant_system_prompt(self.app, False)
         self.assertIn("БЫСТРЫЕ КОМАНДЫ", prompt)
+        self.assertIn(quick_commands.KEYBOARD_LABEL, prompt)
         self.assertIn("quick_cmd_create", prompt)
+        self.assertIn(quick_commands.KEYBOARD_LABEL, row["desc"])
         self.assertEqual(tool_groups.group_of("quick_cmd_list"), "quick_commands")
         self.assertIn("quick_commands", tool_groups.pick("создай быструю команду склад"))
         self.assertEqual(tool_groups.unassigned(jarvis._assistant_tool_list(self.app, True)), [])
@@ -172,6 +179,55 @@ class QuickCommandsTest(unittest.TestCase):
         self.assertIn(quick_commands.SEED_TITLE, sent[0][0])
         buttons = sent[0][1]["inline_keyboard"]
         self.assertTrue(any(b[0]["callback_data"].startswith("qc:") for b in buttons))
+
+    def test_keyboard_label_opens_menu(self):
+        quick_commands.ensure_seeded()
+        calls = []
+        sent = []
+        saved = (jarvis.tg_bot.send_text, jarvis.requests.post)
+        jarvis.tg_bot.send_text = lambda token, chat, text, reply_markup=None, **k: sent.append((text, reply_markup)) or [1]
+        jarvis.requests.post = lambda *a, **k: calls.append(1) or R({})
+        try:
+            jarvis.handle_assistant_message("tok", CHAT, quick_commands.KEYBOARD_LABEL, message_id=7)
+        finally:
+            jarvis.tg_bot.send_text, jarvis.requests.post = saved
+        self.assertEqual(calls, [])
+        self.assertTrue(sent)
+        buttons = sent[0][1]["inline_keyboard"]
+        self.assertTrue(any(b[0]["callback_data"].startswith("qc:") for b in buttons))
+
+    def test_keyboard_installs_once_and_hides_when_skill_off(self):
+        quick_commands.ensure_seeded()
+        sent = []
+
+        def post(token, method, payload):
+            sent.append(payload)
+            return {"ok": True, "result": {"message_id": len(sent)}}
+
+        saved = jarvis.tg_post
+        jarvis.tg_post = post
+        try:
+            jarvis._sync_quick_commands_keyboard("tok", CHAT)
+            jarvis._sync_quick_commands_keyboard("tok", CHAT)
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0]["reply_markup"]["keyboard"][0][0]["text"], quick_commands.KEYBOARD_LABEL)
+            self.assertTrue(sent[0]["reply_markup"]["is_persistent"])
+            self.assertEqual(quick_commands.keyboard_chat(), str(CHAT))
+            quick_commands.create(TITLE, BODY)
+            self.assertEqual(quick_commands.keyboard_chat(), str(CHAT))
+            self.app["telegramSkills"] = {"quick_commands": False}
+            jarvis._sync_quick_commands_keyboard("tok", CHAT)
+            jarvis._sync_quick_commands_keyboard("tok", CHAT)
+            self.assertEqual(len(sent), 2)
+            self.assertTrue(sent[1]["reply_markup"]["remove_keyboard"])
+            self.assertEqual(quick_commands.keyboard_chat(), "")
+            access_testing.patch_roles(self, default="full", owners=())
+            self.app["telegramSkills"] = {}
+            jarvis._sync_quick_commands_keyboard("tok", 200)
+            self.assertEqual(len(sent), 2)
+        finally:
+            jarvis.tg_post = saved
+            access_testing.patch_roles(self, owners=(CHAT,))
 
     def test_backup_gitignore_and_http_file(self):
         quick_commands.ensure_seeded()
