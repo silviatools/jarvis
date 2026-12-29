@@ -54,6 +54,7 @@ import card_ledger
 import cars_parking
 import notes_docs
 import dialog_images
+import quick_commands
 from foods_data import FOODS, FOOD_CATEGORIES
 from off_products_data import OFF_PRODUCTS
 
@@ -1225,7 +1226,8 @@ def _static_forbidden(path: Path) -> bool:
     """Файлы, которые нельзя отдать по HTTP и нельзя класть в архив кода."""
     name = path.name
     if name in (route_skill.KEYS_NAME, route_skill.KEYS_NAME + ".tmp", "jarvis_max_user.json", "jarvis_notes.json", "jarvis_notes.json.tmp",
-                dialog_images.STORE_NAME, dialog_images.STORE_NAME + ".tmp") or name.startswith("jarvis_max_user."):
+                dialog_images.STORE_NAME, dialog_images.STORE_NAME + ".tmp",
+                quick_commands.STORE_NAME, quick_commands.STORE_NAME + ".tmp") or name.startswith("jarvis_max_user."):
         return True
     return "jarvis_max" in path.parts or "jarvis_notes" in path.parts or dialog_images.FILES_DIR_NAME in path.parts
 
@@ -1247,7 +1249,7 @@ def build_backup_zip() -> bytes:
                       "jarvis_webpush.json", "jarvis_tg_watch.json", "jarvis_mail.json", "jarvis_plan_tasks.json", "jarvis_ai_usage.jsonl", "jarvis_ai_diag.jsonl", "jarvis_routes.json", "jarvis_health_drafts.json",
                       "jarvis_newspaper_cache.json", "jarvis_newspaper_state.json", "jarvis_newspaper_latest.html",
                       "jarvis_newspaper_latest.pdf", "jarvis_newspaper_latest.png", "jarvis_card_ledger.json", "jarvis_study_journals.json", "jarvis_cars.json", "jarvis_notes.json", "jarvis_ai_review.json", "jarvis_tg_access.json",
-                      dialog_images.STORE_NAME}
+                      dialog_images.STORE_NAME, quick_commands.STORE_NAME}
 
         # 1. Project code — every file directly in the script's directory
         #    (skips subdirectories, e.g. .git, so no VCS history is dragged in;
@@ -7419,7 +7421,7 @@ _ACCESS_DENY_EXTRA = {
 def _owner_only_tools() -> set:
     names = set(_ACCESS_DENY_EXTRA)
     names |= set(TG_TOOL_NAMES) - (set(tg_bot.TOOL_NAMES) if tg_bot else set())
-    for mod in (max_tools, tg_watch_skill, moodle_skill, browse_skill, route_skill, cars_parking, cost_review, plan_skill, tg_access):
+    for mod in (max_tools, tg_watch_skill, moodle_skill, browse_skill, route_skill, cars_parking, cost_review, plan_skill, tg_access, quick_commands):
         names |= set(getattr(mod, "TOOL_NAMES", None) or ())
     return names
 
@@ -7477,6 +7479,7 @@ def _prompt_sections(app, with_tg: bool, groups) -> str:
         + (route_skill.prompt_section(st) if on("routes") and not guest else "")
         + (notes_docs.prompt_section(st) if on("notes") else "")
         + (cars_parking.prompt_section(st) if on("parking") and _parking_owner_ok() else "")
+        + (quick_commands.prompt_section(st) if on("quick_commands") and not guest else "")
         + (tg_tools.prompt_section(st, groups) if with_tg and on(*tg_any) else "")
         + (max_tools.prompt_section(st) if max_tools and _max_allowed(with_tg, st) and on("max_read") else "")
     )
@@ -7578,6 +7581,10 @@ def execute_assistant_tool(name: str, inp: dict, app: dict, site_url: str, with_
     if name in dialog_images.TOOL_NAMES:
         return dialog_images.execute(name, inp, (app or {}).get("telegramSkills"),
                                      tg_bot.get_ctx() if tg_bot else None)
+    if name in quick_commands.TOOL_NAMES:
+        if _turn_role() != "owner":
+            return {"error": "Быстрые команды доступны только владельцу."}
+        return quick_commands.execute(name, inp, (app or {}).get("telegramSkills"), getattr(_plan_scope, "on", False))
     if name in cars_parking.TOOL_NAMES:
         if not _parking_owner_ok():
             return {"error": "Резидентские разрешения доступны только владельцу."}
@@ -8016,7 +8023,7 @@ _LOOP_FALLBACK = {"maxSteps": 8, "sameCallRetries": 0, "errorStop": 4, "resultMa
                   "openaiTimeout": 90, "openaiHeavyTimeout": 240, "openaiTimeoutRetries": 1,
                   "openaiHeavyChars": 40000, "fileReadChars": 60000}
 # Чтения, повтор которых с теми же аргументами и без записей между ними ничего не даёт: модель уже получила эти данные выше.
-_READ_TOOLS = {"get_data", "get_weather", "calendar_list", "calendar_list_events", "reminders_list", "study_schedule", "browse_tabs", "browse_status", "dialog_images_list", "dialog_read_image", "notes_search", "notes_read"}
+_READ_TOOLS = {"get_data", "get_weather", "calendar_list", "calendar_list_events", "reminders_list", "study_schedule", "browse_tabs", "browse_status", "dialog_images_list", "dialog_read_image", "notes_search", "notes_read", "quick_cmd_list"}
 _NEUTRAL_TOOLS = {"tools_more", "navigate"}
 # Результаты чтения файлов и вложений не обрезаем: пользователь просит разобрать документ целиком.
 _NO_TRUNC_TOOL = re.compile(r"attachment|_read$|read_file|get_file|received_file|file_read")
@@ -8833,6 +8840,50 @@ def _prepare_bot_reply(token, chat_id, reply, quote, settings):
     return tg_history.reply_block(reply, target_text, quote), target_images
 
 
+def _quick_commands_owner_ready(chat_id) -> bool:
+    if _chat_role(chat_id) != "owner":
+        return False
+    return quick_commands.skill_on((load_app_data() or {}).get("telegramSkills"))
+
+
+def _send_quick_commands_menu(token: str, chat_id) -> None:
+    quick_commands.ensure_seeded()
+    markup = quick_commands.menu_markup()
+    text = quick_commands.menu_text()
+    try:
+        if tg_bot:
+            tg_bot.send_text(token, chat_id, text, reply_markup=markup if markup.get("inline_keyboard") else None)
+        else:
+            send_message(token, chat_id, text)
+    except Exception as e:
+        print(f"  quick commands menu: {e.__class__.__name__}", flush=True)
+
+
+def _handle_quick_command_callback(token: str, cq: dict, data: str) -> None:
+    """Кнопка списка быстрых команд: запускает сохранённый текст как сообщение с названием."""
+    cmd_id = data[3:]
+    msg = cq.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    uid = (cq.get("from") or {}).get("id")
+    cmd = None
+    if chat_id and uid == chat_id and _quick_commands_owner_ready(chat_id):
+        cmd = quick_commands.get_command(cmd_id)
+    try:
+        tg_post(token, "answerCallbackQuery", {
+            "callback_query_id": cq.get("id"),
+            **({} if cmd else {"text": "Команда недоступна"}),
+        })
+    except Exception:
+        pass
+    if not cmd:
+        return
+    threading.Thread(
+        target=handle_assistant_message,
+        args=(token, chat_id, cmd["title"], None, msg.get("message_id")),
+        daemon=True,
+    ).start()
+
+
 def handle_assistant_message(token: str, chat_id, text: str, images: list = None, message_id: int = None,
                              reply_message: dict = None, reply_quote: dict = None, message_date=None):
     if _chat_role(chat_id) is None:
@@ -8841,8 +8892,15 @@ def handle_assistant_message(token: str, chat_id, text: str, images: list = None
     # история диалога перемешивается между потоками.
     with tg_bot.chat_lock(chat_id):
         original_text, turn_images = text, list(images or [])
+        log_label = None
         try:
             app = load_app_data() or {}
+            if _quick_commands_owner_ready(chat_id) and not turn_images and quick_commands.is_menu_request(original_text):
+                _send_quick_commands_menu(token, chat_id)
+                return
+            invoked = None
+            if _quick_commands_owner_ready(chat_id) and not turn_images:
+                invoked = quick_commands.match_invoke(original_text)
             if tg_history.skill_on(app.get("telegramSkills")):
                 if reply_message:
                     try:
@@ -8857,8 +8915,13 @@ def handle_assistant_message(token: str, chat_id, text: str, images: list = None
                                       (reply_message or {}).get("message_id"))
                 except Exception as exc:
                     print(f"  bot history save: {type(exc).__name__}", flush=True)
+            if invoked:
+                # Модель получает сохранённый текст. В архиве остаётся название, которое написал пользователь.
+                text = invoked["text"]
+                log_label = invoked["title"]
             _handle_assistant_message(token, chat_id, text, turn_images, message_id, archive_text=original_text,
-                                      reply_to=(reply_message or {}).get("message_id"), message_date=message_date)
+                                      reply_to=(reply_message or {}).get("message_id"), message_date=message_date,
+                                      log_label=log_label)
         finally:
             tg_history.set_dialog()
 
@@ -8889,7 +8952,7 @@ def _record_turn(stats: dict, cfg: dict, func: str, text: str, chat_id=None):
 
 
 def _handle_assistant_message(token: str, chat_id, text: str, images: list, message_id,
-                              archive_text=None, reply_to=None, message_date=None):
+                              archive_text=None, reply_to=None, message_date=None, log_label=None):
     """Один запрос пользователя. Стоимость всех вызовов модели этого хода копится в ai_usage и попадает в подпись."""
     role = _chat_role(chat_id)
     if role is None:
@@ -8897,14 +8960,14 @@ def _handle_assistant_message(token: str, chat_id, text: str, images: list, mess
     # Расход не-владельца — числом id и режима в журнале ИИ; тексты в журнал не попадают.
     cost_token = (ai_usage.open_turn(None if role == "owner" else chat_id, role) if ai_usage else None)
     try:
-        _assistant_chat_turn(token, chat_id, text, images, message_id, archive_text, reply_to, message_date)
+        _assistant_chat_turn(token, chat_id, text, images, message_id, archive_text, reply_to, message_date, log_label)
     finally:
         if cost_token is not None:
             ai_usage.close_turn(cost_token)
 
 
 def _assistant_chat_turn(token: str, chat_id, text: str, images: list, message_id,
-                         archive_text=None, reply_to=None, message_date=None):
+                         archive_text=None, reply_to=None, message_date=None, log_label=None):
     def say(msg: str):
         try:
             tg_bot.send_text(token, chat_id, msg)
@@ -8947,13 +9010,14 @@ def _assistant_chat_turn(token: str, chat_id, text: str, images: list, message_i
         tool_groups.forget(chat_id)
     title_box = {}
     title_thread = None
+    title_src = log_label if log_label is not None else text
     if is_new:
-        tg_bot.start_dialog(chat_id, tg_bot.fallback_title(text))
+        tg_bot.start_dialog(chat_id, tg_bot.fallback_title(title_src))
         # Название считается в другом потоке, но это тот же запрос: его цена входит в сумму хода.
         turn_ctx = contextvars.copy_context()
         title_thread = threading.Thread(
             target=lambda: turn_ctx.run(lambda: title_box.update(
-                t=generate_dialog_title(title_conf[0], title_conf[1], title_conf[2], text, effort=title_conf[4]))),
+                t=generate_dialog_title(title_conf[0], title_conf[1], title_conf[2], title_src, effort=title_conf[4]))),
             daemon=True)
         title_thread.start()
 
@@ -8978,7 +9042,7 @@ def _assistant_chat_turn(token: str, chat_id, text: str, images: list, message_i
         """Подпись с названием диалога и стоимостью этого хода; вызывать, когда ответ точно ушёл в историю."""
         wait_title()
         if is_new:
-            tg_bot.rename_dialog(chat_id, title_box.get("t") or tg_bot.fallback_title(text))
+            tg_bot.rename_dialog(chat_id, title_box.get("t") or tg_bot.fallback_title(title_src))
             dialog = tg_bot.current_dialog(chat_id) or {}
             tg_history.set_dialog(chat_id, dialog.get("id"), dialog.get("title") or "")
         else:
@@ -9025,7 +9089,7 @@ def _assistant_chat_turn(token: str, chat_id, text: str, images: list, message_i
         # Ход про медицинские документы или ответ сайту: текст сообщения в журнал ходов не пишем.
         if role != "owner" or health_note or any(str(t).startswith(("health_", "browse_")) for t in stats.get("tools") or []):
             return ""
-        return text
+        return log_label if log_label is not None else text
     try:
         answer, nav_links = loop_fn(turn, api_key, model, app, site_url, with_tg,
                                     extra_system=health_note + browse_note,
@@ -9235,6 +9299,7 @@ def _assistant_tool_list_all(app, with_tg: bool) -> list:
          (not tg_bot or tg_bot.get_ctx() is None or (tg_user and tg_user.is_owner_chat(tg_bot.get_ctx().chat_id))) else []) + \
         (notes_docs.TOOLS if notes_docs.skill_on((app or {}).get("telegramSkills")) else []) + \
         (cars_parking.TOOLS if cars_parking.skill_on((app or {}).get("telegramSkills")) and _parking_owner_ok() else []) + \
+        (quick_commands.TOOLS if quick_commands.skill_on((app or {}).get("telegramSkills")) and _turn_role() == "owner" else []) + \
         (cost_review.TOOLS if cost_review and cost_review.skill_on((app or {}).get("telegramSkills")) and _aicost_owner_ok() else [])
 
 
@@ -9373,6 +9438,7 @@ def assistant_skills_catalog() -> list:
         + notes_docs.SKILLS
         + cars_parking.SKILLS
         + tg_access.SKILLS
+        + quick_commands.SKILLS
     )
 
 
@@ -10704,6 +10770,8 @@ def updates_loop():
                             token, cq,
                             lambda tk, cid_, reply: threading.Thread(
                                 target=handle_assistant_message, args=(tk, cid_, reply), daemon=True).start())
+                    elif data_str.startswith("qc:"):
+                        _handle_quick_command_callback(token, cq, data_str)
                     else:
                         tg_post(token, "answerCallbackQuery", {"callback_query_id": cq.get("id")})
                 except Exception as e:
@@ -10759,6 +10827,9 @@ def updates_loop():
                     _bot_message_batches.cancel(token, cid)
                 tg_bot.reset(cid)
                 send_message(token, cid, "Контекст диалога сброшен. Следующее сообщение начнёт новый диалог.")
+                continue
+            if text and quick_commands.is_menu_request(text) and _quick_commands_owner_ready(cid):
+                _send_quick_commands_menu(token, cid)
                 continue
             # Всё, что не /команда — обращение к ассистенту (get_data/navigate/
             # add_task поверх данных проекта). В отдельном потоке: цикл tool-use
@@ -14038,6 +14109,14 @@ class JarvisHandler(SimpleHTTPRequestHandler):
                        else {"lines": [], "total": {}, "quality": {}, "error": "Журнал расхода на сервере недоступен."})
         elif route.startswith("/api/aicost/"):
             self._aicost_get(route)
+        elif route == "/api/quick-commands":
+            quick_commands.ensure_seeded()
+            state = (load_app_data() or {}).get("telegramSkills")
+            self._json(200, {"commands": quick_commands.list_commands(),
+                             "enabled": quick_commands.skill_on(state)})
+        elif route == "/api/quick-commands/tools":
+            state = (load_app_data() or {}).get("telegramSkills")
+            self._json(200, quick_commands.voice_payload(state))
         elif route == "/api/plan/tasks":
             self._json(200, {"tasks": plan_skill.list_tasks(), **plan_skill.summary()} if plan_skill
                        else {"tasks": [], "active": 0, "total": 0, "error": "Планирование на сервере недоступно."})
@@ -14305,6 +14384,8 @@ class JarvisHandler(SimpleHTTPRequestHandler):
             self._ai_usage_post()
         elif route.startswith("/api/aicost/"):
             self._aicost_post(route)
+        elif route.startswith("/api/quick-commands"):
+            self._quick_commands_post(route)
         elif route.startswith("/api/plan/"):
             self._plan_post(route)
         elif route == "/api/moodle/tool":
@@ -16238,6 +16319,40 @@ class JarvisHandler(SimpleHTTPRequestHandler):
             out["note"] = "Картинку здесь не показать: снимок ушёл в Telegram, если отправка включена."
         self._json(200, out)
 
+    def _quick_commands_post(self, route: str):
+        """Быстрые команды: настройки на сайте и инструменты голосового ассистента."""
+        length = self._content_length() or 0
+        if length > 16 * 1024:
+            self._json(413, {"error": "body too large"})
+            return
+        try:
+            payload = json.loads(self.rfile.read(length) or b"{}") if length else {}
+        except Exception as e:
+            self._json(400, {"error": str(e)})
+            return
+        if not isinstance(payload, dict):
+            payload = {}
+        state = (load_app_data() or {}).get("telegramSkills")
+        try:
+            if route == "/api/quick-commands/tool":
+                name = payload.get("name")
+                if name not in quick_commands.TOOL_NAMES:
+                    self._json(400, {"error": "unknown tool"})
+                else:
+                    self._json(200, execute_assistant_tool(name, payload.get("input") or {}, load_app_data() or {}, "", False))
+            elif route == "/api/quick-commands":
+                self._json(200, quick_commands.create(payload.get("title"), payload.get("text")))
+            elif route == "/api/quick-commands/update":
+                self._json(200, quick_commands.update(payload))
+            elif route == "/api/quick-commands/delete":
+                self._json(200, quick_commands.delete(payload))
+            else:
+                self._json(404, {"error": "not found"})
+        except ValueError as e:
+            self._json(200, {"ok": False, "error": str(e)})
+        except Exception as e:
+            self._json(200, {"ok": False, "error": e.__class__.__name__})
+
     def _plan_post(self, route: str):
         """Плановые задачи: управление из настроек и вызов инструментов голосовым ассистентом."""
         if plan_skill is None:
@@ -16828,6 +16943,10 @@ def main():
 
     os.chdir(DIR)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        quick_commands.ensure_seeded()
+    except Exception as e:
+        print(f"NOTE: quick commands seed: {e.__class__.__name__}", flush=True)
     if deck_skill:   # видно в логах Railway после деплоя: поставился ли LibreOffice для превью презентаций
         print("Презентации: превью слайдов (LibreOffice + pdftoppm):",
               "доступно" if deck_skill.db.preview_available() else "НЕ найдено — слайды придут только файлом")
