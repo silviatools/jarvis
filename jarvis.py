@@ -1806,11 +1806,12 @@ def handle_checklist_callback(token: str, cq: dict):
 # приложения, а значит и в браузер. Браузеру ходить в iCloud нельзя (CORS),
 # поэтому и сайт, и Telegram-бот работают через /api/apple/* этого сервера.
 #
-# Напоминания Apple с iOS 13 переехали на закрытый протокол: у части аккаунтов
-# списки VTODO в CalDAV ещё видны, у части — нет. Поэтому здесь два пути:
-# сначала пробуем CalDAV, а если списков дел там нет — работаем через «мост»
-# на Быстрых командах: телефон забирает очередь действий (/api/apple/bridge/
-# pull) и присылает назад свежий список напоминаний (/api/apple/bridge/push).
+# Напоминания Apple с iOS 13 живут в закрытом хранилище. CalDAV iCloud после
+# обновления аккаунта часто ещё отдаёт leftover-коллекции VTODO, которых нет
+# в приложении «Напоминания». Эти коллекции не считаем настоящими Напоминаниями
+# и не читаем/не пишем их. Чтение и запись — только через мост Быстрых команд:
+# телефон забирает очередь (/api/apple/bridge/pull) и присылает список
+# (/api/apple/bridge/push).
 #
 # Чтение — свободное. Любая запись (добавить/изменить/удалить) идёт только с
 # confirmed:true, то есть после явного согласия пользователя: подтверждение
@@ -2812,54 +2813,15 @@ def bridge_push(payload: dict) -> dict:
     return {"ok": True, "count": len(reminders)}
 
 
-# ── Напоминания: общий слой (CalDAV, иначе мост) ───────────────────────────
+# ── Напоминания: только мост Быстрых команд ────────────────────────────────
 
 def apple_reminders_backend() -> str:
-    """'caldav' | 'bridge' | '' — что доступно прямо сейчас."""
-    if apple_creds():
-        try:
-            if apple_discover()["todoLists"]:
-                return "caldav"
-        except AppleError:
-            pass
+    """'bridge' | '' — leftover CalDAV VTODO не считается Напоминаниями."""
     return "bridge" if apple_bridge_token() else ""
-
-
-def _apple_todo_from(block: list, list_name: str) -> dict:
-    p_due, v_due = _ics_prop(block, "DUE")
-    if v_due is None:
-        p_due, v_due = _ics_prop(block, "DTSTART")
-    due, _all_day = _ics_read_dt(p_due, v_due) if v_due is not None else ("", False)
-    status = (_ics_text(block, "STATUS") or "").upper()
-    return {
-        "id": _ics_text(block, "UID"),
-        "title": _ics_text(block, "SUMMARY") or "(без названия)",
-        "list": list_name, "due": due,
-        "notes": _ics_text(block, "DESCRIPTION"),
-        "done": status == "COMPLETED",
-    }
 
 
 def apple_reminders_list(list_name=None, include_done=False, limit=200) -> dict:
     backend = apple_reminders_backend()
-    if backend == "caldav":
-        disc = apple_discover()
-        lists = disc["todoLists"]
-        if list_name:
-            lists = [_apple_pick(lists, list_name)]
-        items = []
-        for coll in lists:
-            resp = _apple_report(coll["href"], _apple_calendar_query("VTODO"))
-            if resp.status_code not in (200, 207):
-                continue
-            for _href, _etag, text in _apple_collect(resp, "VTODO"):
-                for block in _ics_blocks(text, "VTODO"):
-                    items.append(_apple_todo_from(block, coll["name"]))
-        if not include_done:
-            items = [i for i in items if not i["done"]]
-        items.sort(key=lambda r: (r.get("due") or "9999", r.get("title") or ""))
-        return {"source": "icloud", "lists": [c["name"] for c in lists], "reminders": items[:limit]}
-
     if backend == "bridge":
         data = bridge_load()
         items = list(data.get("reminders") or [])
@@ -2877,7 +2839,10 @@ def apple_reminders_list(list_name=None, include_done=False, limit=200) -> dict:
                      + (f", обновлён {age} мин назад." if age is not None else ", ещё ни разу не присылался.")),
             "reminders": items[:limit],
         }
-    raise AppleError("Напоминания не подключены: ни списков дел в iCloud, ни моста Быстрых команд (APPLE_BRIDGE_TOKEN).")
+    raise AppleError(
+        "Напоминания не подключены: нужен мост Быстрых команд (APPLE_BRIDGE_TOKEN). "
+        "Списки дел CalDAV iCloud не являются Напоминаниями приложения."
+    )
 
 
 def _apple_bridge_alive() -> bool:
@@ -2891,59 +2856,38 @@ def apple_reminders_create(fields: dict) -> dict:
         raise AppleError("У напоминания должно быть название.")
     due_raw = fields.get("due") or ""
 
-    if apple_reminders_backend() == "caldav":
-        disc = apple_discover()
-        coll = _apple_pick(disc["todoLists"], fields.get("list"))
-        uid = str(uuid.uuid4()).upper()
-        lines = [f"UID:{uid}", f"DTSTAMP:{_ics_stamp()}", f"SUMMARY:{_ics_escape(title)}", "STATUS:NEEDS-ACTION"]
-        if due_raw:
-            due = apple_parse_dt(due_raw)
-            lines.append(_ics_write_dt("DUE", due, isinstance(due, date) and not isinstance(due, datetime)))
-        if fields.get("notes"):
-            lines.append(f"DESCRIPTION:{_ics_escape(fields['notes'])}")
-        _apple_put(urljoin(coll["href"], uid + ".ics"), _apple_wrap("VTODO", lines))
-        return {"ok": True, "id": uid, "list": coll["name"], "title": title}
-
     # Мост: только если телефон уже хотя бы раз забирал очередь. Иначе «создал»
     # врёт — без Shortcuts в Apple Напоминания ничего не попадёт.
     # Напоминание ≠ событие календаря: сюда не подставляем календарный fallback.
+    # leftover CalDAV VTODO тоже не пишем: приложение «Напоминания» их не видит.
     if apple_bridge_token() and _apple_bridge_alive():
         return bridge_enqueue("create", {"title": title, "list": fields.get("list") or "",
                                          "due": due_raw, "notes": fields.get("notes") or ""})
     if apple_bridge_token():
         raise AppleError(
-            "Напоминания через iCloud недоступны, а мост Быстрых команд ещё ни разу "
-            "не синхронизировался. Запусти на телефоне команду «Jarvis Напоминания» "
+            "Мост Быстрых команд ещё ни разу не синхронизировался. "
+            "Запусти на телефоне команду «Jarvis Напоминания» "
             "(см. apple-setup.md) — после первого обмена смогу создавать напоминания."
         )
     raise AppleError(
-        "Напоминания не подключены: iCloud не отдаёт списки дел, мост Быстрых команд "
-        "не настроен. Настрой Shortcuts по apple-setup.md — «напомни» создаёт именно "
-        "напоминание Apple, не событие календаря."
+        "Напоминания не подключены: мост Быстрых команд не настроен. "
+        "Задай APPLE_BRIDGE_TOKEN и собери «Jarvis Напоминания» по apple-setup.md. "
+        "Фраза: «добавь в Напоминания …». Просто «напомни» ставит плановую задачу, "
+        "не кружок Apple."
     )
 
 
 def apple_reminders_update(rid: str, patch: dict) -> dict:
     patch = patch or {}
-    if apple_reminders_backend() == "caldav":
-        coll, url, etag, text = _apple_find(rid, "VTODO")
-        _apple_put(url, _apple_patch_ics(text, "VTODO", patch, "todo"), etag)
-        return {"ok": True, "id": rid, "list": coll["name"]}
     if apple_bridge_token() and _apple_bridge_alive():
         return bridge_enqueue("update", {"id": rid, "patch": patch})
-    raise AppleError("Напоминания не подключены (нет iCloud-списков дел и не работает мост Shortcuts).")
+    raise AppleError("Напоминания не подключены: мост Shortcuts не работает.")
 
 
 def apple_reminders_delete(rid: str) -> dict:
-    if apple_reminders_backend() == "caldav":
-        coll, url, etag, _text = _apple_find(rid, "VTODO")
-        r = _apple_dav("DELETE", url, headers={"If-Match": etag} if etag else None)
-        if r.status_code not in (200, 204, 404):
-            raise AppleError(f"iCloud не удалил напоминание ({r.status_code}).")
-        return {"ok": True, "id": rid, "list": coll["name"]}
     if apple_bridge_token() and _apple_bridge_alive():
         return bridge_enqueue("delete", {"id": rid})
-    raise AppleError("Напоминания не подключены (нет iCloud-списков дел и не работает мост Shortcuts).")
+    raise AppleError("Напоминания не подключены: мост Shortcuts не работает.")
 
 
 def apple_status() -> dict:
@@ -2971,15 +2915,20 @@ def apple_status() -> dict:
         "updatedAt": bridge.get("updatedAt") or 0,
         "lastPullAt": bridge.get("lastPullAt") or 0,
     }
-    out["remindersBackend"] = ("caldav" if out["todoLists"]
-                               else ("bridge" if out["bridgeConfigured"] and (bridge.get("lastPullAt") or 0)
-                                     else ("bridge_pending" if out["bridgeConfigured"] else "")))
+    # leftover VTODO в todoLists не делают статус «через iCloud» и не включают
+    # чтение CalDAV: приложение «Напоминания» эти коллекции не показывает.
+    out["remindersBackend"] = ("bridge" if out["bridgeConfigured"] and (bridge.get("lastPullAt") or 0)
+                               else ("bridge_pending" if out["bridgeConfigured"] else ""))
+    leftover = bool(out["todoLists"])
     if out["remindersBackend"] == "bridge_pending":
         out["remindersHint"] = ("Токен моста есть, но Быстрая команда ещё ни разу не "
                                 "синхронизировалась — запусти «Jarvis Напоминания» на телефоне.")
-    elif not out["remindersBackend"] and out["calendarConfigured"]:
-        out["remindersHint"] = ("Списки дел iCloud не видны. Чтобы «напомни» создавало "
-                                "напоминания Apple, настрой Shortcuts (apple-setup.md).")
+    elif not out["remindersBackend"]:
+        prefix = ("CalDAV отдаёт старые списки дел, приложение «Напоминания» их не показывает. "
+                  if leftover else "")
+        out["remindersHint"] = (prefix + "Напоминания читаются и создаются через Быструю команду: "
+                                "задайте APPLE_BRIDGE_TOKEN и настройте «Jarvis Напоминания» "
+                                "(apple-setup.md). Фраза: «добавь в Напоминания …».")
     return out
 
 

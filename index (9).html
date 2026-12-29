@@ -8730,8 +8730,7 @@ function AppleConnectionCard({ embedded }) {
   React.useEffect(load, [load]);
 
   const s = state;
-  const remindersLabel = s.remindersBackend === 'caldav' ? 'через iCloud'
-    : s.remindersBackend === 'bridge' ? 'через Быструю команду'
+  const remindersLabel = s.remindersBackend === 'bridge' ? 'через Быструю команду'
     : s.remindersBackend === 'bridge_pending' ? 'мост ждёт Shortcuts'
     : 'не подключены';
   const ago = (ms) => {
@@ -8765,7 +8764,7 @@ function AppleConnectionCard({ embedded }) {
           </div>
           <div>
             <span className="text-[var(--text-muted)]">Напоминания: </span>
-            <span className={s.remindersBackend ? 'text-green-600' : 'text-[var(--text-subtle)]'}>{remindersLabel}</span>
+            <span className={(s.remindersBackend === 'bridge' || s.remindersBackend === 'bridge_pending') ? 'text-green-600' : 'text-[var(--text-subtle)]'}>{remindersLabel}</span>
             {s.remindersBackend === 'bridge' && (
               <span className="text-[var(--text-subtle)]">
                 {' '}· список с телефона {ago(s.bridge?.updatedAt)}, в очереди {s.bridge?.queue || 0}
@@ -8776,7 +8775,7 @@ function AppleConnectionCard({ embedded }) {
           {s.error && <div className="text-amber-600">{s.error}</div>}
           {!s.calendarConfigured && (
             <p className="text-xs text-[var(--text-subtle)] pt-1">
-              Подключение: в переменные окружения сервера (Railway → Variables) добавьте <span className="font-mono">ICLOUD_APPLE_ID</span> и <span className="font-mono">ICLOUD_APP_PASSWORD</span> — пароль приложения создаётся на account.apple.com. Для Напоминаний, если iCloud их не отдаёт, ещё <span className="font-mono">APPLE_BRIDGE_TOKEN</span> и Быстрая команда на телефоне.
+              Подключение: в переменные окружения сервера (Railway → Variables) добавьте <span className="font-mono">ICLOUD_APPLE_ID</span> и <span className="font-mono">ICLOUD_APP_PASSWORD</span> — пароль приложения создаётся на account.apple.com. Для Напоминаний нужны <span className="font-mono">APPLE_BRIDGE_TOKEN</span> и Быстрая команда на телефоне: списки дел CalDAV iCloud не являются Напоминаниями приложения.
             </p>
           )}
         </div>
