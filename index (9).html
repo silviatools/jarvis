@@ -8420,6 +8420,100 @@ function RoutesBlock({ data }) {
   </AssistantBlock>;
 }
 
+function QuickCommandsBlock({ data }) {
+  const [rows, setRows] = React.useState(null);
+  const [err, setErr] = React.useState('');
+  const [busy, setBusy] = React.useState('');
+  const [title, setTitle] = React.useState('');
+  const [text, setText] = React.useState('');
+  const [editId, setEditId] = React.useState('');
+  const load = React.useCallback(() => {
+    fetch('/api/quick-commands').then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(j => { setRows(j.commands || []); setErr(''); })
+      .catch(e => { setRows(r => r || []); setErr('Не удалось загрузить команды: ' + e.message); });
+  }, []);
+  React.useEffect(() => { load(); }, [load]);
+  const skillOff = (data.telegramSkills || {}).quick_commands === false;
+  const resetForm = () => { setTitle(''); setText(''); setEditId(''); };
+  const save = async () => {
+    setBusy('save');
+    try {
+      const route = editId ? '/api/quick-commands/update' : '/api/quick-commands';
+      const body = editId ? { id: editId, new_title: title, text } : { title, text };
+      const j = await (await fetch(route, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      })).json();
+      if (j.ok === false) setErr(j.error || 'Не получилось');
+      else { setErr(''); resetForm(); }
+    } catch (e) { setErr('Сервер не ответил: ' + e.message); }
+    setBusy('');
+    load();
+  };
+  const remove = async (id, name) => {
+    if (!confirm('Удалить быструю команду «' + name + '»?')) return;
+    setBusy(id);
+    try {
+      const j = await (await fetch('/api/quick-commands/delete', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }),
+      })).json();
+      if (j.ok === false) setErr(j.error || 'Не получилось');
+      else { setErr(''); if (editId === id) resetForm(); }
+    } catch (e) { setErr('Сервер не ответил: ' + e.message); }
+    setBusy('');
+    load();
+  };
+  const badge = (
+    <>
+      {(rows || []).length > 0 && <span className="text-[10px] px-2 py-0.5 rounded-full bg-sky-100 text-sky-800">{rows.length}</span>}
+      {skillOff && <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">навык выключен</span>}
+    </>
+  );
+  return (
+    <AssistantBlock id="quick-commands" title="Быстрые команды" badge={badge}
+      subtitle="Название в чате с ботом запускает сохранённый текст">
+      <p className="text-sm text-[var(--text-muted)]">
+        В Telegram напишите название команды или откройте список: «быстрые команды» либо /commands.
+        Выполнится сохранённый текст, как обычное сообщение ассистенту.
+      </p>
+      {err && <div className="text-sm text-amber-600">{err}</div>}
+      {rows === null && <p className="text-sm text-[var(--text-subtle)]">Загружаю…</p>}
+      {rows && rows.length === 0 && !err && (
+        <p className="text-sm text-[var(--text-subtle)]">Пока ни одной команды.</p>
+      )}
+      <div className="divide-y divide-[var(--border)]" data-testid="quick-commands-list">
+        {(rows || []).map(c => (
+          <div key={c.id} className="py-3" data-testid="quick-command">
+            <div className="font-medium text-sm break-words">{c.title}</div>
+            <p className="text-xs text-[var(--text-subtle)] mt-1 whitespace-pre-wrap break-words">{c.text}</p>
+            <div className="flex flex-wrap gap-2 mt-2">
+              <button className="btn-secondary text-xs px-3 py-1.5" disabled={!!busy}
+                onClick={() => { setEditId(c.id); setTitle(c.title); setText(c.text); }}>Изменить</button>
+              <button className="text-xs px-3 py-1.5 rounded-lg text-[var(--text-muted)] hover:bg-red-50 hover:text-red-600"
+                disabled={busy === c.id} onClick={() => remove(c.id, c.title)}>Удалить</button>
+            </div>
+          </div>
+        ))}
+      </div>
+      <div className="space-y-2 pt-2">
+        <div className="text-sm font-medium">{editId ? 'Изменить команду' : 'Новая команда'}</div>
+        <input className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm"
+          data-testid="quick-command-title" placeholder="Название" value={title} maxLength={80}
+          onChange={e => setTitle(e.target.value)} />
+        <textarea className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm min-h-[96px]"
+          data-testid="quick-command-text" placeholder="Текст, который выполнится" value={text}
+          onChange={e => setText(e.target.value)} />
+        <div className="flex flex-wrap gap-2">
+          <button className="btn-primary text-sm px-3 py-1.5" data-testid="quick-command-save"
+            disabled={busy === 'save' || !title.trim() || !text.trim()} onClick={save}>
+            {editId ? 'Сохранить' : 'Добавить'}
+          </button>
+          {editId && <button className="btn-secondary text-sm px-3 py-1.5" onClick={resetForm}>Отмена</button>}
+        </div>
+      </div>
+    </AssistantBlock>
+  );
+}
+
 function PlannedTasksBlock({ data }) {
   const [rows, setRows] = React.useState(null);
   const [err, setErr] = React.useState('');
@@ -9230,6 +9324,8 @@ function TelegramSettings({ data, setData }) {
       )}
 
       <TgAccessCard />
+
+      <QuickCommandsBlock data={data} />
 
       <AssistantSkillsCard data={data} setData={setData} />
     </div>
@@ -10770,6 +10866,7 @@ function VoiceAssistantSettings({ data, setData }) {
       </div>
 
       <PlannedTasksBlock data={data} />
+      <QuickCommandsBlock data={data} />
       <RoutesBlock data={data} />
       <BrowseBlock data={data} setData={setData} />
 
@@ -18264,6 +18361,19 @@ async function loadMailTools(force) {
 }
 
 // Планирование: напоминания и поручения, которые ассистент ставит себе (plan_skill.py).
+let QUICK_CMD_AGENT_TOOLS = [];
+let QUICK_CMD_AGENT_PROMPT = '';
+let quickCmdToolsLoadedAt = 0;
+async function loadQuickCmdTools(force) {
+  if (!force && Date.now() - quickCmdToolsLoadedAt < 20000) return;
+  try {
+    const j = await (await fetch('/api/quick-commands/tools')).json();
+    QUICK_CMD_AGENT_TOOLS = j.tools || [];
+    QUICK_CMD_AGENT_PROMPT = j.prompt || '';
+    quickCmdToolsLoadedAt = Date.now();
+  } catch (e) { QUICK_CMD_AGENT_TOOLS = []; QUICK_CMD_AGENT_PROMPT = ''; }
+}
+
 let PLAN_AGENT_TOOLS = [];
 let PLAN_AGENT_PROMPT = '';
 let planToolsLoadedAt = 0;
@@ -18469,7 +18579,7 @@ ${NOTES_AGENT_TOOLS.some(t => t.name === 'notes_create') ? '«Запиши» / �
 
 9. study_schedule(from?, to?) — расписание пар пользователя в университете (РЭУ, сайт rasp.rea.ru). Вопросы про пары, учёбу, универ, аудиторию, во сколько занятия — сначала этот инструмент. Пары автоматически дублируются в Apple Календарь «Учеба» — сам их туда не добавляй. «Подключи на пару сейчас» — study_join, не browse_start.
 
-${TG_AGENT_PROMPT}${MAX_AGENT_PROMPT}${MARKET_AGENT_PROMPT}${WATCH_AGENT_PROMPT}${MAIL_AGENT_PROMPT}${PLAN_AGENT_PROMPT}${ROUTE_AGENT_PROMPT}${MOODLE_AGENT_PROMPT}${BROWSE_AGENT_PROMPT}${STUDY_JOURNAL_PROMPT}${NOTES_AGENT_PROMPT}${PARKING_AGENT_PROMPT}${AICOST_AGENT_PROMPT}${BOTUSERS_AGENT_PROMPT}ПОДТВЕРЖДЕНИЕ: удаление (delete_record, kanban_delete_task), любая запись в финансовые разделы (помечены выше «финансовое») и любая запись в Apple Календарь/Напоминания требуют явного согласия пользователя. Если в инструменте нет confirmed:true — вызов ничего не сделает и вернёт needs_confirmation. Когда это произошло: опиши пользователю простыми словами, что именно собираешься сделать, и спроси подтверждение как ФИНАЛЬНЫЙ текстовый ответ (не вызывай инструмент повторно в этом же ответе). Только когда пользователь подтвердит СЛЕДУЮЩИМ сообщением («да», «подтверждаю» и т.п.) — вызови тот же инструмент ещё раз с confirmed:true. Для события календаря в тексте подтверждения обязательно название календаря из message; если buttons:true — вопрос с кнопками уже в чате, не дублируй. needs_choice значит календарь не выбран: выбери лучший из calendars и повтори вызов, пользователю пока не пиши. needs_clarification — задай вопрос из message и остановись, событие не создано.
+${TG_AGENT_PROMPT}${MAX_AGENT_PROMPT}${MARKET_AGENT_PROMPT}${WATCH_AGENT_PROMPT}${MAIL_AGENT_PROMPT}${PLAN_AGENT_PROMPT}${QUICK_CMD_AGENT_PROMPT}${ROUTE_AGENT_PROMPT}${MOODLE_AGENT_PROMPT}${BROWSE_AGENT_PROMPT}${STUDY_JOURNAL_PROMPT}${NOTES_AGENT_PROMPT}${PARKING_AGENT_PROMPT}${AICOST_AGENT_PROMPT}${BOTUSERS_AGENT_PROMPT}ПОДТВЕРЖДЕНИЕ: удаление (delete_record, kanban_delete_task), любая запись в финансовые разделы (помечены выше «финансовое») и любая запись в Apple Календарь/Напоминания требуют явного согласия пользователя. Если в инструменте нет confirmed:true — вызов ничего не сделает и вернёт needs_confirmation. Когда это произошло: опиши пользователю простыми словами, что именно собираешься сделать, и спроси подтверждение как ФИНАЛЬНЫЙ текстовый ответ (не вызывай инструмент повторно в этом же ответе). Только когда пользователь подтвердит СЛЕДУЮЩИМ сообщением («да», «подтверждаю» и т.п.) — вызови тот же инструмент ещё раз с confirmed:true. Для события календаря в тексте подтверждения обязательно название календаря из message; если buttons:true — вопрос с кнопками уже в чате, не дублируй. needs_choice значит календарь не выбран: выбери лучший из calendars и повтори вызов, пользователю пока не пиши. needs_clarification — задай вопрос из message и остановись, событие не создано.
 
 Правила:
 - Сначала вызови нужные инструменты, потом дай один короткий финальный ответ обычным текстом — без JSON и разметки.
@@ -18605,6 +18715,17 @@ async function executeVoiceTool(name, input, nav, data) {
       return noop(await res.json());
     } catch (e) {
       return noop({ error: 'Сервер не ответил по почте: ' + e.message });
+    }
+  }
+  if (name.startsWith('quick_cmd_')) {
+    try {
+      const res = await fetch('/api/quick-commands/tool', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, input }),
+      });
+      return noop(await res.json());
+    } catch (e) {
+      return noop({ error: 'Сервер не ответил по быстрым командам: ' + e.message });
     }
   }
   if (name.startsWith('plan_')) {
@@ -18913,6 +19034,7 @@ async function runVoiceAgentClaude(convo, apiKey, model, data, nav, maxSteps) {
   await loadWatchTools();
   await loadMailTools();
   await loadPlanTools();
+  await loadQuickCmdTools();
   await loadMoodleTools();
   await loadBrowseTools();
   await loadRouteTools();
@@ -18932,7 +19054,7 @@ async function runVoiceAgentClaude(convo, apiKey, model, data, nav, maxSteps) {
         'anthropic-version': '2023-06-01',
         'anthropic-dangerous-direct-browser-access': 'true',
       },
-      body: JSON.stringify({ model, max_tokens: 800, system, messages: convo, tools: [...VOICE_AGENT_TOOLS, ...TG_AGENT_TOOLS, ...MAX_AGENT_TOOLS, ...MARKET_AGENT_TOOLS, ...WATCH_AGENT_TOOLS, ...MAIL_AGENT_TOOLS, ...PLAN_AGENT_TOOLS, ...ROUTE_AGENT_TOOLS, ...MOODLE_AGENT_TOOLS, ...BROWSE_AGENT_TOOLS, ...STUDY_JOURNAL_TOOLS, ...NOTES_AGENT_TOOLS, ...PARKING_AGENT_TOOLS, ...AICOST_AGENT_TOOLS, ...BOTUSERS_AGENT_TOOLS] }),
+      body: JSON.stringify({ model, max_tokens: 800, system, messages: convo, tools: [...VOICE_AGENT_TOOLS, ...TG_AGENT_TOOLS, ...MAX_AGENT_TOOLS, ...MARKET_AGENT_TOOLS, ...WATCH_AGENT_TOOLS, ...MAIL_AGENT_TOOLS, ...PLAN_AGENT_TOOLS, ...QUICK_CMD_AGENT_TOOLS, ...ROUTE_AGENT_TOOLS, ...MOODLE_AGENT_TOOLS, ...BROWSE_AGENT_TOOLS, ...STUDY_JOURNAL_TOOLS, ...NOTES_AGENT_TOOLS, ...PARKING_AGENT_TOOLS, ...AICOST_AGENT_TOOLS, ...BOTUSERS_AGENT_TOOLS] }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
@@ -19064,6 +19186,7 @@ async function runVoiceAgentOpenAI(convo, apiKey, model, data, nav, maxSteps, ef
   await loadWatchTools();
   await loadMailTools();
   await loadPlanTools();
+  await loadQuickCmdTools();
   await loadMoodleTools();
   await loadBrowseTools();
   await loadRouteTools();
@@ -19073,7 +19196,7 @@ async function runVoiceAgentOpenAI(convo, apiKey, model, data, nav, maxSteps, ef
   await loadAiCostTools();
   await loadBotUsersTools();
   const system = buildVoiceAgentSystemPrompt(data, lastVoiceUserText(convo));
-  const tools = [...VOICE_AGENT_TOOLS, ...TG_AGENT_TOOLS, ...MAX_AGENT_TOOLS, ...MARKET_AGENT_TOOLS, ...WATCH_AGENT_TOOLS, ...MAIL_AGENT_TOOLS, ...PLAN_AGENT_TOOLS, ...ROUTE_AGENT_TOOLS, ...MOODLE_AGENT_TOOLS, ...BROWSE_AGENT_TOOLS, ...STUDY_JOURNAL_TOOLS, ...NOTES_AGENT_TOOLS, ...PARKING_AGENT_TOOLS, ...AICOST_AGENT_TOOLS, ...BOTUSERS_AGENT_TOOLS].map(t => ({
+  const tools = [...VOICE_AGENT_TOOLS, ...TG_AGENT_TOOLS, ...MAX_AGENT_TOOLS, ...MARKET_AGENT_TOOLS, ...WATCH_AGENT_TOOLS, ...MAIL_AGENT_TOOLS, ...PLAN_AGENT_TOOLS, ...QUICK_CMD_AGENT_TOOLS, ...ROUTE_AGENT_TOOLS, ...MOODLE_AGENT_TOOLS, ...BROWSE_AGENT_TOOLS, ...STUDY_JOURNAL_TOOLS, ...NOTES_AGENT_TOOLS, ...PARKING_AGENT_TOOLS, ...AICOST_AGENT_TOOLS, ...BOTUSERS_AGENT_TOOLS].map(t => ({
     type: 'function',
     function: { name: t.name, description: t.description, parameters: t.input_schema },
   }));
