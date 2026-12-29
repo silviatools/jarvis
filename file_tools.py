@@ -2,7 +2,8 @@
 file_tools.py — чтение и создание файлов популярных форматов для ассистента.
 
 Чтение (read_file): txt/md/csv/json/html/код, docx, xlsx/xlsm, xls, pptx, pdf (с
-текстовым слоем), rtf, odt/ods/odp, zip.
+текстовым слоем), rtf, odt/ods/odp, zip. Книги Excel — все листы и все строки;
+продолжение — offset или sheet.
 Создание (build): docx, xlsx, pptx, pdf (с кириллицей), а также csv/txt/md/json/html
 как есть. Документы собираются из лёгкой markdown-разметки (заголовки #, списки,
 таблицы |…|, **жирный**, *курсив*, `код`, ``` блоки ```, --- разделитель).
@@ -93,53 +94,189 @@ def _read_docx(data: bytes) -> str:
 def _fmt_cell(v) -> str:
     if v is None:
         return ""
+    if isinstance(v, bool):
+        return "TRUE" if v else "FALSE"
+    try:
+        import datetime as dt
+        if isinstance(v, dt.datetime):
+            if v.hour or v.minute or v.second or v.microsecond:
+                return v.strftime("%Y-%m-%d %H:%M:%S")
+            return v.strftime("%Y-%m-%d")
+        if isinstance(v, dt.date):
+            return v.isoformat()
+        if isinstance(v, dt.time):
+            return v.strftime("%H:%M:%S")
+    except Exception:
+        pass
     if isinstance(v, float) and v.is_integer():
         return str(int(v))
     return str(v).replace("\n", " ")
 
 
-def _read_xlsx(data: bytes) -> str:
+def _xlsx_shown(val, formula):
+    """Кэш формулы, иначе сама формула, иначе значение ячейки."""
+    if val is not None:
+        return _fmt_cell(val)
+    if isinstance(formula, str) and formula.startswith("="):
+        return formula
+    return _fmt_cell(formula)
+
+
+def _row_line(cells: list) -> str:
+    while cells and not cells[-1]:
+        cells.pop()
+    return " | ".join(cells) if cells else ""
+
+
+def _pick_sheet(names: list, sheet):
+    if sheet in (None, ""):
+        return None
+    want = str(sheet).strip()
+    if want in names:
+        return want
+    low = want.casefold()
+    hit = [n for n in names if n.casefold() == low]
+    if len(hit) == 1:
+        return hit[0]
+    hit = [n for n in names if low in n.casefold()]
+    if len(hit) == 1:
+        return hit[0]
+    raise FileToolError("листа «" + want + "» нет. Листы: " + ", ".join(f"«{n}»" for n in names))
+
+
+def _append_capped(out: list, line: str, total: list):
+    total[0] += len(line) + (1 if out else 0)
+    if total[0] > READ_HARD_CAP:
+        raise FileToolError(
+            f"в таблице больше {READ_HARD_CAP} символов текста — слишком большой для чтения целиком; "
+            "укажи sheet или разбейте файл")
+    out.append(line)
+
+
+def _xlsx_merge_maps(ws):
+    """Покрытые ячейки → координата начала объединения; список диапазонов для шапки."""
+    covered, ranges = {}, []
+    try:
+        merged = list(ws.merged_cells.ranges)
+    except Exception:
+        return covered, ranges
+    for rng in merged:
+        ranges.append(str(rng))
+        origin = (rng.min_row, rng.min_col)
+        for r in range(rng.min_row, rng.max_row + 1):
+            for c in range(rng.min_col, rng.max_col + 1):
+                if (r, c) != origin:
+                    covered[(r, c)] = origin
+    return covered, ranges
+
+
+def _read_xlsx(data: bytes, sheet=None) -> str:
     try:
         import openpyxl
     except ImportError:
         _need("openpyxl", "openpyxl")
-    wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-    wf = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=False)   # формулы без кэша значений
-    out = []
-    for ws in wb.worksheets:
-        out.append(f"## Лист «{ws.title}»")
+    wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True)
+    wf = openpyxl.load_workbook(io.BytesIO(data), data_only=False)   # формулы без кэша значений
+    names = list(wb.sheetnames)
+    chosen = _pick_sheet(names, sheet)
+    out, total = [], [0]
+    listing = ", ".join(f"«{n}»" for n in names) or "нет"
+    _append_capped(out, f"## Книга: {len(names)} лист(ов): {listing}", total)
+    for name in names:
+        if chosen and name != chosen:
+            continue
+        ws, wsf = wb[name], wf[name]
+        hidden = ""
+        state = getattr(ws, "sheet_state", "visible") or "visible"
+        if state != "visible":
+            hidden = f", {state}"
+        max_r, max_c = ws.max_row or 0, ws.max_column or 0
+        covered, ranges = _xlsx_merge_maps(ws)
+        head = f"## Лист «{name}» ({max_r}×{max_c}{hidden})"
+        if ranges:
+            shown = ", ".join(ranges[:20])
+            more = f" и ещё {len(ranges) - 20}" if len(ranges) > 20 else ""
+            head += f"; объединения: {shown}{more}"
+        _append_capped(out, head, total)
+        if max_r < 1 or max_c < 1:
+            _append_capped(out, "[пустой лист]", total)
+            continue
         n = 0
-        frows = wf[ws.title].iter_rows(values_only=True)
-        for row, frow in zip(ws.iter_rows(values_only=True), frows):
-            cells = [_fmt_cell(v if v is not None or not (isinstance(f, str) and f.startswith("=")) else f)
-                     for v, f in zip(row, frow)]
-            while cells and not cells[-1]:
-                cells.pop()
-            if not cells:
+        for r in range(1, max_r + 1):
+            cells = []
+            for c in range(1, max_c + 1):
+                src_r, src_c = covered.get((r, c), (r, c))
+                val = ws.cell(src_r, src_c).value
+                formula = wsf.cell(src_r, src_c).value
+                cells.append(_xlsx_shown(val, formula))
+            line = _row_line(cells)
+            if not line:
                 continue
-            out.append(" | ".join(cells))
+            _append_capped(out, line, total)
             n += 1
-            if n >= 500:
-                out.append("[…строки дальше обрезаны]")
-                break
+        if n == 0:
+            _append_capped(out, "[пустой лист]", total)
     return "\n".join(out)
 
 
-def _read_xls(data: bytes) -> str:
+def _xls_cell(book, cell) -> str:
+    try:
+        import xlrd
+    except ImportError:
+        _need("xlrd", "xlrd")
+    if cell.ctype == xlrd.XL_CELL_DATE:
+        try:
+            return _fmt_cell(xlrd.xldate_as_datetime(cell.value, book.datemode))
+        except Exception:
+            return _fmt_cell(cell.value)
+    if cell.ctype == xlrd.XL_CELL_BOOLEAN:
+        return "TRUE" if cell.value else "FALSE"
+    if cell.ctype == xlrd.XL_CELL_EMPTY:
+        return ""
+    return _fmt_cell(cell.value)
+
+
+def _read_xls(data: bytes, sheet=None) -> str:
     try:
         import xlrd
     except ImportError:
         _need("xlrd", "xlrd")
     wb = xlrd.open_workbook(file_contents=data)
-    out = []
+    names = list(wb.sheet_names())
+    chosen = _pick_sheet(names, sheet)
+    out, total = [], [0]
+    listing = ", ".join(f"«{n}»" for n in names) or "нет"
+    _append_capped(out, f"## Книга: {len(names)} лист(ов): {listing}", total)
     for sh in wb.sheets():
-        out.append(f"## Лист «{sh.name}»")
-        for r in range(min(sh.nrows, 500)):
-            cells = [_fmt_cell(sh.cell_value(r, c)) for c in range(sh.ncols)]
-            while cells and not cells[-1]:
-                cells.pop()
-            if cells:
-                out.append(" | ".join(cells))
+        if chosen and sh.name != chosen:
+            continue
+        covered = {}
+        ranges = []
+        for rlo, rhi, clo, chi in getattr(sh, "merged_cells", []) or []:
+            ranges.append(f"R{rlo + 1}C{clo + 1}:R{rhi}C{chi}")
+            for r in range(rlo, rhi):
+                for c in range(clo, chi):
+                    if (r, c) != (rlo, clo):
+                        covered[(r, c)] = (rlo, clo)
+        head = f"## Лист «{sh.name}» ({sh.nrows}×{sh.ncols})"
+        if ranges:
+            shown = ", ".join(ranges[:20])
+            more = f" и ещё {len(ranges) - 20}" if len(ranges) > 20 else ""
+            head += f"; объединения: {shown}{more}"
+        _append_capped(out, head, total)
+        n = 0
+        for r in range(sh.nrows):
+            cells = []
+            for c in range(sh.ncols):
+                sr, sc = covered.get((r, c), (r, c))
+                cells.append(_xls_cell(wb, sh.cell(sr, sc)))
+            line = _row_line(cells)
+            if not line:
+                continue
+            _append_capped(out, line, total)
+            n += 1
+        if n == 0:
+            _append_capped(out, "[пустой лист]", total)
     return "\n".join(out)
 
 
@@ -287,15 +424,20 @@ _READERS = {"docx": _read_docx, "xlsx": _read_xlsx, "xlsm": _read_xlsx, "xls": _
 _LEGACY = {"doc": "docx", "ppt": "pptx"}
 
 
-def read_file(data: bytes, name: str, limit: int = READ_LIMIT, offset: int = 0) -> dict:
-    """→ {text, truncated, format, total, offset, next_offset?, note?}.
+def read_file(data: bytes, name: str, limit: int = READ_LIMIT, offset: int = 0, sheet=None) -> dict:
+    """→ {text, truncated, format, total, offset, next_offset?, note?, sheets?}.
     limit — размер чанка; offset — с какого символа продолжить. Не режем молча: при обрезке
-    next_offset и note говорят, как дочитать. FileToolError — понятная причина отказа."""
+    next_offset и note говорят, как дочитать. sheet — один лист книги xlsx/xls.
+    FileToolError — понятная причина отказа."""
     ext = ext_of(name)
     if ext in _LEGACY:
         raise FileToolError(f"формат .{ext} устарел и не читается — пересохраните файл как .{_LEGACY[ext]}")
     try:
-        if ext in _READERS:
+        if ext in ("xlsx", "xlsm"):
+            text = _read_xlsx(data, sheet=sheet)
+        elif ext == "xls":
+            text = _read_xls(data, sheet=sheet)
+        elif ext in _READERS:
             text = _READERS[ext](data)
         elif ext in TEXT_EXT or not ext:
             text = _decode(data)
@@ -332,8 +474,13 @@ def read_file(data: bytes, name: str, limit: int = READ_LIMIT, offset: int = 0) 
         chunk = chunk + f"\n[{note}]"
     elif offset and total:
         note = f"показано {offset + 1}–{end} из {total} символов (конец файла)"
-    return {"text": chunk, "truncated": truncated, "format": ext, "total": total,
-            "offset": offset, "next_offset": next_offset, "note": note}
+    out = {"text": chunk, "truncated": truncated, "format": ext, "total": total,
+           "offset": offset, "next_offset": next_offset, "note": note}
+    if ext in ("xlsx", "xlsm", "xls"):
+        first = (text.split("\n", 1)[0] if text else "")
+        if first.startswith("## Книга:"):
+            out["sheets_line"] = first
+    return out
 
 
 # ══ разбор markdown-разметки в блоки ═════════════════════════════════════════
