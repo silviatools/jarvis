@@ -18455,6 +18455,7 @@ ${navList}
 
 3. create_record(collection, fields) / update_record(collection, id, patch) / delete_record(collection, id) — добавить/изменить/удалить запись. Коллекции:
 ${writeList}
+${NOTES_AGENT_TOOLS.some(t => t.name === 'notes_create') ? '«Запиши» / «запиши номер» / «сохрани» без слов «в базу данных» — документ в Прочее → Заметки (notes_create / notes_update), не knowledgeNotes. Явное «запиши в базу данных» — knowledgeNotes. Не говори, что записал, пока инструмент не вернул успех.\n' : ''}
 
 4. Канбан-доска «Задачи» (house_tasks) устроена отдельно от прочих разделов — свои инструменты: kanban_create_task, kanban_update_task, kanban_delete_task, kanban_move_task, kanban_add_comment, kanban_delete_comment, kanban_add_subtask, kanban_toggle_subtask. Вложения задачи (фото, видео, документы) пользователь крепит в карточке на сайте; kanban_update_task их не меняет. В get_data(house_tasks) они видны как attachments.
 
@@ -18476,7 +18477,8 @@ ${TG_AGENT_PROMPT}${MAX_AGENT_PROMPT}${MARKET_AGENT_PROMPT}${WATCH_AGENT_PROMPT}
 - Перед созданием/изменением записи по незнакомой структуре сначала вызови get_data по этому разделу, чтобы увидеть форму существующих записей (имена полей, форматы).
 - Если просят открыть/показать раздел — вызови navigate и коротко подтверди («Открываю»).
 - Если данных нет или вопрос не по теме проекта — так и скажи, не выдумывай.
-- Никогда не удаляй и не меняй финансовые данные без подтверждения, даже если пользователь говорит это как бы между делом.${voiceReplyExtra(data, userText)}`;
+- Никогда не удаляй и не меняй финансовые данные без подтверждения, даже если пользователь говорит это как бы между делом.
+${NOTES_AGENT_TOOLS.some(t => t.name === 'notes_create') ? '- «Запиши» без «в базу данных» сохраняй в Заметки. Не утверждай, что запись создана, если инструмент этого не подтвердил.\n' : ''}${voiceReplyExtra(data, userText)}`;
 }
 
 // Погода — не часть данных проекта (пользователь её только смотрит, ничего

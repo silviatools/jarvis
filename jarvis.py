@@ -7182,11 +7182,17 @@ def _prompt_pieces(app: dict = None, with_tg: bool = False) -> dict:
         f"СЕГОДНЯ: {today.isoformat()}, {weekday_str}, сейчас {now_clock} МСК. Используй эти дату, день недели и время "
         "как факт — не вычисляй день недели сам по числу, он уже дан.\n\n"
     )
+    notes_on = notes_docs.skill_on((app or {}).get("telegramSkills"))
+    notes_save = (
+        "«Запиши» / «запиши номер» / «сохрани» без слов «в базу данных» — документ в Прочее → Заметки (notes_create / notes_update), не knowledgeNotes. "
+        "Явное «запиши в базу данных» — knowledgeNotes. Не говори, что записал, пока инструмент не вернул успех.\n"
+    ) if notes_on else ""
     items = (
         "У тебя есть инструменты, покрывающие весь проект — всё то же самое, что пользователь делает руками:\n\n"
         f"1. get_data(domain) — прочитать актуальные данные раздела. Разделы:\n{domain_list}\n\n"
         f"2. navigate(target) — дать пользователю ссылку на раздел сайта. Разделы:\n{nav_list}\n\n"
-        f"3. create_record(collection, fields) / update_record(collection, id, patch) / delete_record(collection, id) — добавить/изменить/удалить запись. Коллекции:\n{write_list}\n\n"
+        f"3. create_record(collection, fields) / update_record(collection, id, patch) / delete_record(collection, id) — добавить/изменить/удалить запись. Коллекции:\n{write_list}\n"
+        + notes_save + "\n"
         "4. Канбан-доска «Задачи» (house_tasks) устроена отдельно от прочих разделов — свои инструменты: "
         "kanban_create_task, kanban_update_task, kanban_delete_task, kanban_move_task, kanban_add_comment, "
         "kanban_delete_comment, kanban_add_subtask, kanban_toggle_subtask. "
@@ -7258,15 +7264,22 @@ def _prompt_pieces(app: dict = None, with_tg: bool = False) -> dict:
         "как бы между делом.\n"
         "- Резидентское парковочное разрешение — вкладка «Разрешения» (parking_permit_create), не заметка автомобиля и не plan_create. "
         "Напоминания разрешения уже уходят владельцу в Telegram."
+        + (("\n- «Запиши» без «в базу данных» сохраняй в Заметки. Не утверждай, что запись создана, если инструмент этого не подтвердил.")
+           if notes_on else "")
     )
     return {"head": head, "date": date_block, "about": about_block, "items": items, "tail": tail}
 
-def _prompt_items_compact(on, domain_list: str, nav_list: str, write_list: str) -> str:
+def _prompt_items_compact(on, domain_list: str, nav_list: str, write_list: str, notes_on: bool = False) -> str:
     """Короткий перечень возможностей: что делает инструмент и его параметры — в описаниях инструментов, здесь только правила."""
+    notes_save = (
+        "«Запиши» без «в базу данных» — notes_create / notes_update в Заметки, не knowledgeNotes. "
+        "Явное «в базу данных» — knowledgeNotes. Не говори, что записал, пока инструмент не вернул успех.\n"
+    ) if notes_on else ""
     out = ("Инструменты покрывают весь проект (подробности — в их описаниях):\n\n"
            f"1. get_data(domain) — актуальные данные раздела. Разделы:\n{domain_list}\n\n"
            f"2. navigate(target) — ссылка на раздел сайта. Разделы:\n{nav_list}\n\n"
-           f"3. create_record / update_record / delete_record(collection, …). Коллекции:\n{write_list}\n\n")
+           f"3. create_record / update_record / delete_record(collection, …). Коллекции:\n{write_list}\n"
+           + notes_save + "\n")
     if on("house", "food"):
         out += ("4. Канбан «Задачи» (house_tasks) — только kanban_*; отметки по дням log_diet_compliance / log_checklist_answer "
                 "(один раз на дату — повтор заменяет прежнюю); продукты плана готовки (meals → cookingPlans[].ingredients) — cooking_plan_*. "
@@ -7399,7 +7412,7 @@ def _turn_role():
 # Новый инструмент личного аккаунта владельца, настроек или удаления — добавлять сюда (или его модуль в _owner_only_tools).
 _ACCESS_DENY_EXTRA = {
     "delete_record", "kanban_delete_task", "kanban_delete_comment", "calendar_delete_event", "reminders_delete", "market_cancel_order",
-    "study_brief_start", "study_chats_scan_now", "study_journal_delete", "study_join",
+    "study_brief_start", "study_chats_scan_now", "study_journal_delete", "study_join", "notes_delete",
 }
 
 
@@ -7491,7 +7504,8 @@ def build_assistant_system_prompt(app: dict = None, with_tg: bool = False, group
     def on(*gs):
         return groups is None or any(g in groups for g in gs)
 
-    items = _prompt_items_compact(on, domain_list, nav_list, write_list) if compact else pc["items"]
+    items = _prompt_items_compact(on, domain_list, nav_list, write_list,
+                                 notes_docs.skill_on((app or {}).get("telegramSkills"))) if compact else pc["items"]
     if tool_groups and groups is not None:
         avail = {t["name"] for t in _assistant_tool_list(app, with_tg)}
         catalog = tool_groups.catalog_line(set(groups), avail)
@@ -8002,7 +8016,7 @@ _LOOP_FALLBACK = {"maxSteps": 8, "sameCallRetries": 0, "errorStop": 4, "resultMa
                   "openaiTimeout": 90, "openaiHeavyTimeout": 240, "openaiTimeoutRetries": 1,
                   "openaiHeavyChars": 40000, "fileReadChars": 60000}
 # Чтения, повтор которых с теми же аргументами и без записей между ними ничего не даёт: модель уже получила эти данные выше.
-_READ_TOOLS = {"get_data", "get_weather", "calendar_list", "calendar_list_events", "reminders_list", "study_schedule", "browse_tabs", "browse_status", "dialog_images_list", "dialog_read_image"}
+_READ_TOOLS = {"get_data", "get_weather", "calendar_list", "calendar_list_events", "reminders_list", "study_schedule", "browse_tabs", "browse_status", "dialog_images_list", "dialog_read_image", "notes_search", "notes_read"}
 _NEUTRAL_TOOLS = {"tools_more", "navigate"}
 # Результаты чтения файлов и вложений не обрезаем: пользователь просит разобрать документ целиком.
 _NO_TRUNC_TOOL = re.compile(r"attachment|_read$|read_file|get_file|received_file|file_read")
