@@ -8859,6 +8859,36 @@ def _send_quick_commands_menu(token: str, chat_id) -> None:
         print(f"  quick commands menu: {e.__class__.__name__}", flush=True)
 
 
+def _sync_quick_commands_keyboard(token: str, chat_id) -> None:
+    """Поставить или снять постоянную кнопку «⚡ Команды» в чате владельца. Повторно не шлёт."""
+    if not token or chat_id is None or _chat_role(chat_id) != "owner":
+        return
+    want = quick_commands.skill_on((load_app_data() or {}).get("telegramSkills"))
+    have = quick_commands.keyboard_chat()
+    try:
+        if want and have != str(chat_id):
+            quick_commands.ensure_seeded()
+            sent = tg_post(token, "sendMessage", {
+                "chat_id": chat_id,
+                "text": "Быстрые команды — кнопка «⚡ Команды» внизу чата.",
+                "reply_markup": quick_commands.reply_keyboard(),
+                "disable_notification": True,
+            })
+            if sent and sent.get("ok"):
+                quick_commands.set_keyboard_chat(chat_id)
+        elif not want and have:
+            sent = tg_post(token, "sendMessage", {
+                "chat_id": int(have) if str(have).lstrip("-").isdigit() else chat_id,
+                "text": "Кнопка быстрых команд убрана.",
+                "reply_markup": quick_commands.remove_keyboard(),
+                "disable_notification": True,
+            })
+            if sent and sent.get("ok"):
+                quick_commands.set_keyboard_chat("")
+    except Exception as e:
+        print(f"  quick commands keyboard: {e.__class__.__name__}", flush=True)
+
+
 def _handle_quick_command_callback(token: str, cq: dict, data: str) -> None:
     """Кнопка списка быстрых команд: запускает сохранённый текст как сообщение с названием."""
     cmd_id = data[3:]
@@ -10822,6 +10852,8 @@ def updates_loop():
                 # Группа или канал: подписку (маршрутизация уведомлений) оставляем, ассистент там не работает.
                 continue
             text = (msg.get("text") or msg.get("caption") or "").strip()
+            if role == "owner":
+                _sync_quick_commands_keyboard(token, cid)
             if tg_bot and text.split("@")[0] in ("/new", "/reset"):
                 if _bot_message_batches:
                     _bot_message_batches.cancel(token, cid)
@@ -16947,6 +16979,15 @@ def main():
         quick_commands.ensure_seeded()
     except Exception as e:
         print(f"NOTE: quick commands seed: {e.__class__.__name__}", flush=True)
+    token = get_token()
+    owner = None
+    if tg_user:
+        try:
+            owner = ((tg_user.status() or {}).get("me") or {}).get("id")
+        except Exception:
+            owner = None
+    if token and owner:
+        _sync_quick_commands_keyboard(token, owner)
     if deck_skill:   # видно в логах Railway после деплоя: поставился ли LibreOffice для превью презентаций
         print("Презентации: превью слайдов (LibreOffice + pdftoppm):",
               "доступно" if deck_skill.db.preview_available() else "НЕ найдено — слайды придут только файлом")
