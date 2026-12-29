@@ -306,7 +306,7 @@ class NotesStoreTest(unittest.TestCase):
         real_read = notes_docs.file_tools.read_file
         pdf_calls = []
 
-        def read_file(data, name, limit=60000):
+        def read_file(data, name, limit=60000, offset=0, sheet=None):
             if str(name).endswith(".pdf"):
                 pdf_calls.append((data, name, limit))
                 return {"text": "строка из pdf", "truncated": False, "format": "pdf"}

@@ -6504,11 +6504,12 @@ ASSISTANT_TOOLS = [
         "description": "Вложение задачи «Дела → Задачи»: action read — прочитать содержимое (docx, xlsx, pptx, pdf, txt и др.), "
                        "action send — прислать файл пользователю в чат. Задача — task_id или task_title; "
                        "вложение — attachment (id или часть имени; если оно единственное — можно не указывать). "
-                       "Длинный файл — чанками: next_offset → повтори с offset.",
+                       "Excel — все листы и все строки. Длинный файл — чанками: next_offset → повтори с offset.",
         "input_schema": {"type": "object", "properties": {
             "task_id": {"type": "string"}, "task_title": {"type": "string"},
             "attachment": {"type": "string"}, "action": {"type": "string", "enum": ["read", "send"]},
-            "offset": {"type": "integer", "description": "С какого символа продолжить чтение длинного файла."}},
+            "offset": {"type": "integer", "description": "С какого символа продолжить чтение длинного файла."},
+            "sheet": {"type": "string", "description": "Имя листа Excel; пусто — все листы."}},
             "required": ["action"]},
     },
     {
@@ -6628,7 +6629,7 @@ STUDY_FILE_TOOLS = [
                     "action send — прислать файл пользователю в чат. Задание — task_id или subject + task_title "
                     "(несколько заданий → needs_clarification со списком; нет → not_found). "
                     "Вложение — attachment (id или часть имени; если единственное — можно не указывать; несколько — уточни). "
-                    "Длинный PDF/текст — чанками: next_offset → повтори с offset. "
+                    "Excel — все листы и все строки. Длинный PDF/текст/таблица — чанками: next_offset → повтори с offset. "
                     "Ошибки: not_found / bad_args / too_large / other — смотри message.",
      "input_schema": {"type": "object", "properties": {
          "task_id": {"type": "string", "description": "id задания из get_data(study)"},
@@ -6636,7 +6637,8 @@ STUDY_FILE_TOOLS = [
          "subject": {"type": "string"}, "task_title": {"type": "string"},
          "attachment": {"type": "string", "description": "id или часть имени вложения"},
          "action": {"type": "string", "enum": ["read", "send"]},
-         "offset": {"type": "integer", "description": "С какого символа продолжить чтение длинного файла (из next_offset)."}},
+         "offset": {"type": "integer", "description": "С какого символа продолжить чтение длинного файла (из next_offset)."},
+         "sheet": {"type": "string", "description": "Имя листа Excel; пусто — все листы."}},
          "required": ["action"]}},
 ]
 STUDY_FILE_TOOL_NAMES = {t["name"] for t in STUDY_FILE_TOOLS}
@@ -6812,7 +6814,7 @@ def _attach_read_error(exc) -> dict:
     return {"error": "other", "message": msg}
 
 
-def _read_or_send_attachment(att: dict, action: str, offset: int = 0, app: dict = None) -> dict:
+def _read_or_send_attachment(att: dict, action: str, offset: int = 0, app: dict = None, sheet=None) -> dict:
     path = _attachment_path(att)
     if path is None:
         return {"error": "bad_args", "message": "некорректное вложение"}
@@ -6835,11 +6837,13 @@ def _read_or_send_attachment(att: dict, action: str, offset: int = 0, app: dict 
         return {"error": "too_large", "message": "файл больше 50 МБ — читать не буду"}
     try:
         limit = _file_read_limit(app)
-        r = file_tools.read_file(path.read_bytes(), name, limit=limit, offset=offset)
+        r = file_tools.read_file(path.read_bytes(), name, limit=limit, offset=offset, sheet=sheet)
     except file_tools.FileToolError as e:
         return _attach_read_error(e)
     out = {"ok": True, "name": name, "text": r["text"], "truncated": r["truncated"], "total": r.get("total"),
            "offset": r.get("offset", 0)}
+    if r.get("sheets_line"):
+        out["sheets"] = r["sheets_line"]
     if r.get("next_offset") is not None:
         out["next_offset"] = r["next_offset"]
         out["note"] = r.get("note") or f"файл длинный — продолжить чтение с offset={r['next_offset']}"
@@ -6924,7 +6928,7 @@ def study_get_attachment(app: dict, inp: dict) -> dict:
         offset = max(0, int(inp.get("offset") or 0))
     except (TypeError, ValueError):
         offset = 0
-    return _read_or_send_attachment(cand[0], inp.get("action"), offset=offset, app=app)
+    return _read_or_send_attachment(cand[0], inp.get("action"), offset=offset, app=app, sheet=inp.get("sheet"))
 
 
 def _kanban_tasks_brief(app: dict) -> list:
@@ -7015,7 +7019,7 @@ def kanban_get_attachment(app: dict, inp: dict) -> dict:
         offset = max(0, int(inp.get("offset") or 0))
     except (TypeError, ValueError):
         offset = 0
-    return _read_or_send_attachment(cand[0], inp.get("action"), offset=offset, app=app)
+    return _read_or_send_attachment(cand[0], inp.get("action"), offset=offset, app=app, sheet=inp.get("sheet"))
 
 
 def _weather_code_label(code) -> str:
@@ -7199,7 +7203,7 @@ def _prompt_pieces(app: dict = None, with_tg: bool = False) -> dict:
         "kanban_create_task, kanban_update_task, kanban_delete_task, kanban_move_task, kanban_add_comment, "
         "kanban_delete_comment, kanban_add_subtask, kanban_toggle_subtask. "
         "Файлы задачи: kanban_attach_file(task_id или task_title, filename, content/sheets) — создать и положить вложением; "
-        "kanban_get_attachment(action read|send) — прочитать или прислать. Через kanban_update_task вложения не меняются. "
+        "kanban_get_attachment(action read|send) — прочитать или прислать. Excel — все листы, длинное — offset. Через kanban_update_task вложения не меняются. "
         "«Сформируй файл и положи в задачу …» → get_data(house_tasks), найди задачу (нет — спроси; новую — create_if_missing), "
         "один вызов kanban_attach_file. Присланный файл — use_received_file.\n\n"
         "5. log_diet_compliance(date, option, kcal) / log_checklist_answer(date, fieldId, option) — отметки по дням "
@@ -7237,7 +7241,8 @@ def _prompt_pieces(app: dict = None, with_tg: bool = False) -> dict:
         "или ближайшую пару, её ссылку и открывает в одной вкладке Chrome на ПК. Не вызывай для этого browse_start "
         "и не выдумывай ссылку.\n\n"
         "10. Файлы в «Учёбе»: study_attach_file — создать файл (docx/xlsx/pptx/pdf/…) и положить вложением; "
-        "study_get_attachment(action read|send) — прочитать или прислать. «Сделай PDF/файл, пришли и добавь в задание»: "
+        "study_get_attachment(action read|send) — прочитать или прислать. Excel — все листы и все строки; "
+        "если truncated — дочитай с offset, не останавливайся на превью. «Сделай PDF/файл, пришли и добавь в задание»: "
         "1) get_data(study) → task_id; 2) собери файл (file_tools: content/sheets или tg_send_file); 3) отправь в Telegram; "
         "4) study_attach_file с task_id и готовым filename+content (или send_to_chat:true в том же вызове после сборки). "
         "Не вызывай attach до создания файла. По subject+task_title: один кандидат — ок; несколько — needs_clarification "
@@ -7307,7 +7312,8 @@ def _prompt_items_compact(on, domain_list: str, nav_list: str, write_list: str, 
                 "«Сделай PDF и вложи»: get_data(study)→task_id → создать файл (content/tg_send_file) → отправить в Telegram → "
                 "study_attach_file(task_id, filename, content) или send_to_chat:true; не attach до создания файла. "
                 "По subject+title: один — ок, несколько — needs_clarification, ноль — not_found; create_if_missing если надо новое; "
-                "присланный файл — use_received_file; study_get_attachment — прочитать/прислать. После успеха скажи, куда положил.\n\n")
+                "присланный файл — use_received_file; study_get_attachment — прочитать/прислать. Excel — все листы, truncated → offset. "
+                "После успеха скажи, куда положил.\n\n")
     out += ("«Напомни …» → плановая задача (plan_create), а не Apple Напоминание, если пользователь прямо не просит Apple. "
             "Резидентское разрешение — parking_permit_* во вкладке «Разрешения», не заметка автомобиля и не plan_create.\n\n")
     return out
@@ -8026,7 +8032,7 @@ _LOOP_FALLBACK = {"maxSteps": 8, "sameCallRetries": 0, "errorStop": 4, "resultMa
 _READ_TOOLS = {"get_data", "get_weather", "calendar_list", "calendar_list_events", "reminders_list", "study_schedule", "browse_tabs", "browse_status", "dialog_images_list", "dialog_read_image", "notes_search", "notes_read", "quick_cmd_list"}
 _NEUTRAL_TOOLS = {"tools_more", "navigate"}
 # Результаты чтения файлов и вложений не обрезаем: пользователь просит разобрать документ целиком.
-_NO_TRUNC_TOOL = re.compile(r"attachment|_read$|read_file|get_file|received_file|file_read")
+_NO_TRUNC_TOOL = re.compile(r"attachment|_read$|read_file|get_file|received_file|file_read|chat_read_file")
 _STOP_NUDGE = ("Несколько вызовов инструментов подряд закончились ошибкой — дальше инструменты отключены. Ответь пользователю "
                "по-русски одним сообщением: что получилось, что нет и почему (по текстам ошибок и подсказкам выше), и что можно сделать дальше. "
                "Не выдумывай результат, которого нет.")
@@ -8135,11 +8141,24 @@ def _check_args(inp: dict, schema: dict) -> dict:
 _LAST_RESPONSE = {}   # (func, model) → время последнего ответа модели: пауза между ходами для журнала диагностики
 
 
+def _history_has_files(history) -> bool:
+    """В ходе есть присланный файл — чтение может занять больше шагов, чем обычный чат."""
+    for m in history or []:
+        c = m.get("content") if isinstance(m, dict) else None
+        if isinstance(c, str) and "[Файл «" in c:
+            return True
+        if isinstance(c, list):
+            for p in c:
+                if isinstance(p, dict) and "[Файл «" in str(p.get("text") or ""):
+                    return True
+    return False
+
+
 class _TurnState:
     """Общее состояние хода ассистента для обоих циклов (Claude и OpenAI): набор инструментов (группы по смыслу запроса,
     tools_more), системный промпт, эскалация на «сложную» модель, счётчики для журнала. Без groups/esc/turn ведёт себя как раньше."""
 
-    def __init__(self, app, with_tg, allowed, groups, esc, out, provider, model, effort, extra_system, compact, cache, role, func, max_steps):
+    def __init__(self, app, with_tg, allowed, groups, esc, out, provider, model, effort, extra_system, compact, cache, role, func, max_steps, history=None):
         self.app, self.with_tg, self.allowed = app, with_tg, allowed
         self.groups = set(groups) if (groups is not None and not allowed and tool_groups) else None
         self.esc = esc if provider == "openai" else None
@@ -8154,7 +8173,11 @@ class _TurnState:
             self.retention = ai_usage.normalize((app or {}).get("settings") or {}).get("cacheRetention", "") if ai_usage else ""
         except Exception:
             self.retention = ""
-        self.rounds = (max_steps or self.loop["maxSteps"]) + 4
+        steps = max_steps or self.loop["maxSteps"]
+        # Длинный Excel (~600 тыс. знаков) не влезает в 8 шагов по 60 тыс. Явный max_steps тестов не трогаем.
+        if max_steps is None and _history_has_files(history):
+            steps = max(int(steps), 24)
+        self.rounds = steps + 4
         self.budget = self.rounds
         self.step = 0
         self.escalated = False
@@ -8537,7 +8560,7 @@ def _assistant_loop_claude(history: list, api_key: str, model: str, app: dict, s
     Возвращает (текст ответа | None, список ссылок navigate). None — агент не
     уложился в отведённые шаги. Ошибки HTTP/сети — как _AssistantError.
     groups — набор групп инструментов (tool_groups; None — все), turn — словарь, куда пишется итог хода для журнала."""
-    ts = _TurnState(app, with_tg, allowed, groups, esc, turn, "claude", model, effort, extra_system, compact, cache, role, func, max_steps)
+    ts = _TurnState(app, with_tg, allowed, groups, esc, turn, "claude", model, effort, extra_system, compact, cache, role, func, max_steps, history)
     convo = list(history)
     nav_links = []
     carried = ""        # текст уже выданных кусков, если ответ упёрся в лимит токенов
@@ -8628,7 +8651,7 @@ def _assistant_loop_openai(history: list, api_key: str, model: str, app: dict, s
     сообщениями role:"tool"), но те же инструменты и та же семантика.
     effort — уровень рассуждений (из Настроек; пусто — не передаётся), esc — {"model","effort","limit"} для перехода на «сложную»
     модель при неудаче, groups/turn/compact/cache — см. _assistant_loop_claude."""
-    ts = _TurnState(app, with_tg, allowed, groups, esc, turn, "openai", model, effort, extra_system, compact, cache, role, func, max_steps)
+    ts = _TurnState(app, with_tg, allowed, groups, esc, turn, "openai", model, effort, extra_system, compact, cache, role, func, max_steps, history)
     convo = list(history)
     nav_links = []
     carried = ""

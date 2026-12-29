@@ -378,7 +378,8 @@ class ResultSizeTests(LoopBase):
         self.assertGreater(len(self.tool_msgs(1)[-1]["content"]), 100000)
 
     def test_file_reading_tools_are_not_cut(self):
-        for name in ("study_get_attachment", "kanban_get_attachment", "notes_read", "tg_get_file", "use_received_file"):
+        for name in ("study_get_attachment", "kanban_get_attachment", "notes_read", "tg_get_file", "use_received_file",
+                     "chat_read_file"):
             self.assertTrue(jarvis._NO_TRUNC_TOOL.search(name), name)
         self.assertFalse(jarvis._NO_TRUNC_TOOL.search("get_data"))
 

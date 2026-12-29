@@ -31,7 +31,8 @@ GROUPS = {
     "study": {"title": "Учёба", "names": ["study_schedule", "study_join", "study_attach_file", "study_get_attachment", "study_brief_start", "study_chats_scan_now", "study_journal_list", "study_journal_write", "study_journal_delete"], "prefixes": ["moodle_"]},
     "bot": {"title": "Файлы, чек-листы, картинки, опросы в чат", "names": [
         "tg_send_checklist", "tg_update_checklist", "tg_get_checklists", "tg_send_file", "tg_generate_image", "tg_send_poll",
-        "tg_send_buttons", "tg_send_location", "tg_send_contact", "tg_send_dice", "tg_react", "tg_pin_message"], "prefixes": []},
+        "tg_send_buttons", "tg_send_location", "tg_send_contact", "tg_send_dice", "tg_react", "tg_pin_message",
+        "chat_read_file"], "prefixes": []},
     "deck": {"title": "Презентации", "names": [], "prefixes": ["presentation_"]},
     "tg_read": {"title": "Личный Telegram: чтение и поиск", "names": [
         "tg_me", "tg_sessions", "tg_list_folders", "tg_list_dialogs", "tg_unread_digest", "tg_chat_info", "tg_list_contacts",

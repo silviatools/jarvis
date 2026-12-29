@@ -102,13 +102,16 @@ TOOLS = [
                      "Либо query — название или фраза: если документ один, вернётся его текст; "
                      "если несколько — список, без полного текста, тогда вызови ещё раз с id. "
                      "Текст документа без оформления. Читаемые файлы (txt, pdf, docx, xlsx и др.) — "
-                     "в files[].text, тем же чтением, что вложения заданий «Учёбы». "
+                     "в files[].text, тем же чтением, что вложения заданий «Учёбы». Excel — все листы; "
+                     "если truncated — повтори notes_read с file и offset из next_offset. "
                      "Фото: если модель его принимает, одна картинка приложена к ответу (files[].seen). "
                      "Остальные фото — повторный вызов с file (id или часть имени). "
                      "Видео, аудио и нечитаемый файл — files[].unread, содержимого нет."),
      "input_schema": {"type": "object", "properties": {
          "id": _STR, "query": _STR,
          "file": {"type": "string", "description": "id или часть имени одного вложения"},
+         "offset": {"type": "integer", "description": "С какого символа продолжить чтение вложения (из next_offset)."},
+         "sheet": {"type": "string", "description": "Имя листа Excel; пусто — все листы."},
      }, "required": []}},
     {"name": "notes_create",
      "description": ("Создать документ в Прочее → Заметки → Документы. "
@@ -144,7 +147,8 @@ PROMPT = (
     "а) Вопрос про заметку, конспект или «что в документе» — сначала notes_search, затем notes_read по id. "
     "Не отвечай по памяти и не выдумывай текст.\n"
     "б) Текст документа и files[].text уже без вёрстки: txt, pdf, docx и прочие читаемые форматы читаются так же, "
-    "как вложения заданий «Учёбы». Если truncated — скажи, что прочитано начало.\n"
+    "как вложения заданий «Учёбы». Excel — все листы и все строки. Если truncated — дочитай notes_read "
+    "с file и offset=next_offset, не останавливайся на начале.\n"
     "в) Фото со seen:true приложено к ответу — смотри его. Если unread говорит, что модель не смотрит фото, "
     "так и скажи: имени и размера достаточно, содержимое не описывай. Несколько фото: смотри приложенное, "
     "для остальных вызови notes_read с file=id.\n"
@@ -181,7 +185,12 @@ def execute(name: str, inp: dict, state) -> dict:
     if name == "notes_search":
         return search_result(inp.get("query") or "", inp.get("limit"))
     if name == "notes_read":
-        return read_result(inp.get("id") or "", inp.get("query") or "", inp.get("file") or "")
+        try:
+            off = max(0, int(inp.get("offset") or 0))
+        except (TypeError, ValueError):
+            off = 0
+        return read_result(inp.get("id") or "", inp.get("query") or "", inp.get("file") or "",
+                           offset=off, sheet=inp.get("sheet"))
     if name == "notes_create":
         return create_result(inp)
     if name == "notes_update":
@@ -459,7 +468,7 @@ def _readable_ext(name: str) -> str:
     return file_tools.ext_of(name or "")
 
 
-def _expand_file(doc: dict, item: dict, budget: list, image_holder: dict, focus: bool) -> dict:
+def _expand_file(doc: dict, item: dict, budget: list, image_holder: dict, focus: bool, offset: int = 0, sheet=None) -> dict:
     """Читает одно вложение. budget — [оставшиеся символы текста]. image_holder['img'] — первое фото."""
     meta = _file_public(item)
     path = _file_path(doc.get("id"), item.get("id"))
@@ -498,13 +507,16 @@ def _expand_file(doc: dict, item: dict, budget: list, image_holder: dict, focus:
         if b"\x00" in sample:
             meta["unread"] = "бинарный файл, содержимое не прочитать"
             return meta
-    limit = min(FILE_TEXT, budget[0])
+    if focus:
+        limit = file_tools.READ_LIMIT if file_tools else FILE_TEXT
+    else:
+        limit = min(FILE_TEXT, budget[0])
     if limit <= 0:
         meta["unread"] = "текст вложения не влез в ответ — вызови notes_read с file=\"" + str(item.get("id") or "") + "\""
         return meta
     try:
         data = path.read_bytes()
-        got = file_tools.read_file(data, name, limit)
+        got = file_tools.read_file(data, name, limit, offset=offset if focus else 0, sheet=sheet if focus else None)
     except file_tools.FileToolError as e:
         meta["unread"] = str(e)
         return meta
@@ -514,6 +526,11 @@ def _expand_file(doc: dict, item: dict, budget: list, image_holder: dict, focus:
     meta["text"] = got.get("text") or ""
     meta["truncated"] = bool(got.get("truncated"))
     meta["format"] = got.get("format") or ext or "txt"
+    if got.get("next_offset") is not None:
+        meta["next_offset"] = got["next_offset"]
+        meta["note"] = got.get("note") or f"продолжение — notes_read с file и offset={got['next_offset']}"
+    if got.get("sheets_line"):
+        meta["sheets"] = got["sheets_line"]
     budget[0] = max(0, budget[0] - len(meta["text"]))
     return meta
 
@@ -543,7 +560,7 @@ def _expand_image(meta: dict, path: Path, mime: str, file_id, image_holder: dict
     return meta
 
 
-def _files_for_read(doc: dict, file_ref: str):
+def _files_for_read(doc: dict, file_ref: str, offset: int = 0, sheet=None):
     files = list(doc.get("files") or [])
     chosen, why = _pick_files(files, file_ref)
     if why == "missing":
@@ -563,7 +580,8 @@ def _files_for_read(doc: dict, file_ref: str):
     expanded = {}
     ordered = sorted(targets, key=lambda item: 0 if item.get("id") == focus_id else 1)
     for item in ordered:
-        expanded[item.get("id")] = _expand_file(doc, item, budget, holder, item.get("id") == focus_id)
+        expanded[item.get("id")] = _expand_file(doc, item, budget, holder, item.get("id") == focus_id,
+                                               offset=offset, sheet=sheet)
     if focus_id:
         shown = [_file_public(item) if item.get("id") != focus_id else expanded[item.get("id")] for item in files]
     else:
@@ -845,7 +863,7 @@ def _with_image(result: dict, image) -> dict:
     return result
 
 
-def read_result(doc_id: str, query: str, file_ref: str = "") -> dict:
+def read_result(doc_id: str, query: str, file_ref: str = "", offset: int = 0, sheet=None) -> dict:
     doc_id = str(doc_id or "").strip()
     query = str(query or "").strip()
     file_ref = str(file_ref or "")
@@ -856,7 +874,7 @@ def read_result(doc_id: str, query: str, file_ref: str = "") -> dict:
             doc = _find(_load(), doc_id)
         if not doc:
             return {"ok": False, "error": "Документ не найден"}
-        image, result = _files_for_read(doc, file_ref)
+        image, result = _files_for_read(doc, file_ref, offset=offset, sheet=sheet)
         return result if not result.get("ok") or result.get("needs_clarification") else _with_image(result, image)
     if not query:
         found = _ranked("", 20)
@@ -868,7 +886,7 @@ def read_result(doc_id: str, query: str, file_ref: str = "") -> dict:
     exact = [doc for doc in found if _fold(doc.get("title") or "") == folded]
     picked = exact[0] if len(exact) == 1 else (found[0] if len(found) == 1 else None)
     if picked is not None:
-        image, result = _files_for_read(picked, file_ref)
+        image, result = _files_for_read(picked, file_ref, offset=offset, sheet=sheet)
         return result if not result.get("ok") or result.get("needs_clarification") else _with_image(result, image)
     return {
         "ok": True,

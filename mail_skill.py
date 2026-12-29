@@ -115,13 +115,14 @@ TOOLS = [
      }, "required": ["account", "folder", "uid"]}},
     {"name": "mail_attachment",
      "description": ("Вложение или картинка письма по index из mail_read. action=read — прочитать содержимое "
-                     "(docx, xlsx, pptx, pdf, txt, csv…; картинку — посмотреть самому); action=send — прислать файл "
+                     "(docx, xlsx, pptx, pdf, txt, csv…; Excel — все листы; картинку — посмотреть самому); action=send — прислать файл "
                      "в текущий чат Telegram (только в боте)."),
      "input_schema": {"type": "object", "properties": {
          "account": _STR, "folder": _STR, "uid": {"type": "integer"},
          "index": {"type": "integer", "description": "Номер вложения из mail_read.attachments."},
          "action": {"type": "string", "enum": ["read", "send"]},
          "offset": {"type": "integer", "description": "С какого символа продолжить чтение длинного файла."},
+         "sheet": {"type": "string", "description": "Имя листа Excel; пусто — все листы."},
      }, "required": ["account", "folder", "uid", "index", "action"]}},
 ]
 TOOL_NAMES = {t["name"] for t in TOOLS}
@@ -1329,7 +1330,9 @@ def tool_attachment(inp: dict, allowed=None, ctx=None, tg_bot=None) -> dict:
                     _image={"media_type": att["mime"], "b64": base64.b64encode(data).decode()})
     try:
         offset = max(0, int(inp.get("offset") or 0))
-        r = file_tools.read_file(data, name, limit=MAX_TEXT, offset=offset)
+        r = file_tools.read_file(data, name, limit=MAX_TEXT, offset=offset, sheet=inp.get("sheet"))
+        if r.get("sheets_line"):
+            info["sheets"] = r["sheets_line"]
     except file_tools.FileToolError as e:
         return dict(info, error=f"Не прочитал: {e}. Могу прислать файл в чат (action=send).")
     out = dict(info, format=r["format"], text=r["text"], total=r.get("total"), offset=r.get("offset", offset))
